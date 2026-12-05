@@ -9,7 +9,6 @@ class AudioService {
   private context: AudioContext | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
   private filters: BiquadFilterNode[] = [];
-  private gainNode: GainNode | null = null;
   private bypass = false;
 
   private playbackRate = 1.0;
@@ -62,6 +61,7 @@ class AudioService {
     }
     const volume = Number(localStorage.getItem('volume') ?? 1);
     this.volume = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1;
+    this.audio.volume = this.volume;
 
     this.forceResetOperationLock();
     window.addEventListener('beforeunload', () => this.forceResetOperationLock());
@@ -257,7 +257,6 @@ class AudioService {
     try {
       this.context = new AudioContext();
       this.sourceNode = this.context.createMediaElementSource(this.audio);
-      this.gainNode = this.context.createGain();
 
       // Create 10-band filter chain
       const savedSettings = this.loadEQSettings();
@@ -269,30 +268,26 @@ class AudioService {
         filter.gain.value = savedSettings[freq.toString()] || 0;
         return filter;
       });
-
-      // Wire up the graph
-      this.applyBypassState();
-
-      // Apply saved volume
-      this.applyVolume(this.volume);
-
-      // Monitor context state
-      this.setupContextStateMonitoring();
-
-      // Restore saved audio device
-      this.restoreSavedAudioDevice();
-
-      console.log('EQ initialization successful');
     } catch (error) {
       console.error('EQ initialization failed:', error);
-      // Fallback: connect audio directly (no EQ)
-      this.sourceNode = null;
-      this.context = null;
+      // 媒体元素绑定不能撤销；保留已绑定的 source/context，允许无 EQ 播放。
+      if (!this.sourceNode) {
+        const context = this.context;
+        this.context = null;
+        void context
+          ?.close()
+          .catch((closeError) => console.error('关闭音频上下文失败:', closeError));
+        return;
+      }
     }
+
+    this.applyBypassState();
+    this.setupContextStateMonitoring();
+    void this.restoreSavedAudioDevice();
   }
 
   private applyBypassState() {
-    if (!this.sourceNode || !this.gainNode || !this.context) return;
+    if (!this.sourceNode || !this.context) return;
 
     try {
       // Disconnect all
@@ -308,31 +303,25 @@ class AudioService {
           /* already disconnected */
         }
       });
-      try {
-        this.gainNode.disconnect();
-      } catch {
-        /* already disconnected */
-      }
 
-      if (this.bypass) {
-        // EQ disabled: source -> gain -> destination
-        this.sourceNode.connect(this.gainNode);
-        this.gainNode.connect(this.context.destination);
+      if (this.bypass || this.filters.length === 0) {
+        // EQ disabled or unavailable: source -> destination
+        this.sourceNode.connect(this.context.destination);
       } else {
-        // EQ enabled: source -> filters[0] -> ... -> filters[9] -> gain -> destination
+        // EQ enabled: source -> filters[0] -> ... -> filters[9] -> destination
         this.sourceNode.connect(this.filters[0]);
         this.filters.forEach((filter, index) => {
           if (index < this.filters.length - 1) {
             filter.connect(this.filters[index + 1]);
           }
         });
-        this.filters[this.filters.length - 1].connect(this.gainNode);
-        this.gainNode.connect(this.context.destination);
+        this.filters[this.filters.length - 1].connect(this.context.destination);
       }
     } catch (error) {
       console.error('Error applying EQ state, attempting fallback:', error);
       try {
         if (this.sourceNode && this.context) {
+          this.sourceNode.disconnect();
           this.sourceNode.connect(this.context.destination);
         }
       } catch (fallbackError) {
@@ -350,7 +339,7 @@ class AudioService {
     this.bypass = !enabled;
     localStorage.setItem('eqBypass', JSON.stringify(this.bypass));
 
-    if (this.sourceNode && this.gainNode && this.context) {
+    if (this.sourceNode && this.context) {
       this.applyBypassState();
     }
   }
@@ -640,13 +629,8 @@ class AudioService {
     const normalizedVolume = Math.max(0, Math.min(1, volume));
     this.volume = normalizedVolume;
 
-    if (this.gainNode && this.context) {
-      this.gainNode.gain.cancelScheduledValues(this.context.currentTime);
-      this.gainNode.gain.setValueAtTime(normalizedVolume, this.context.currentTime);
-    } else {
-      // Fallback: direct volume (no Web Audio context)
-      this.audio.volume = normalizedVolume;
-    }
+    // 音量统一作用于音频元素：EQ/直连回退都不能绕过，也不会重复衰减。
+    this.audio.volume = normalizedVolume;
 
     try {
       localStorage.setItem('volume', normalizedVolume.toString());

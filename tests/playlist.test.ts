@@ -9,15 +9,29 @@ const mocks = vi.hoisted(() => ({
   settings: { setData: { singleSongPlayMode: 'replace' } },
   intelligence: { isIntelligenceMode: false, clearIntelligenceMode: vi.fn() },
   getSongDetail: vi.fn(),
-  preload: vi.fn()
+  preload: vi.fn(),
+  audio: {
+    play: vi.fn(),
+    pause: vi.fn(),
+    stop: vi.fn(),
+    setVolume: vi.fn(),
+    setPlaybackRate: vi.fn(),
+    getCurrentSound: vi.fn(),
+    getCurrentTrack: vi.fn()
+  },
+  dispatchEvent: vi.fn()
 }));
 
-vi.mock('naive-ui', () => ({ createDiscreteApi: () => ({ message: {} }) }));
-vi.mock('@/../i18n/renderer', () => ({ default: { global: { t: (key: string) => key } } }));
-vi.mock('@/hooks/usePlayerHooks', () => ({
-  useSongDetail: () => ({ getSongDetail: mocks.getSongDetail })
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: () => ({ message: { error: vi.fn(), warning: vi.fn(), info: vi.fn() } })
 }));
-vi.mock('@/services/audioService', () => ({ audioService: {} }));
+vi.mock('@/../i18n/renderer', () => ({ default: { global: { t: (key: string) => key } } }));
+vi.mock('@/api/music', () => ({ getParsingMusicUrl: vi.fn() }));
+vi.mock('@/hooks/usePlayerHooks', () => ({
+  useSongDetail: () => ({ getSongDetail: mocks.getSongDetail }),
+  loadLrc: async () => ({ lrcArray: [], lrcTimeArray: [] })
+}));
+vi.mock('@/services/audioService', () => ({ audioService: mocks.audio }));
 vi.mock('@/services/preloadService', () => ({ preloadService: { load: mocks.preload } }));
 vi.mock('@/store/modules/settings', () => ({ useSettingsStore: () => mocks.settings }));
 vi.mock('@/store/modules/intelligenceMode', () => ({
@@ -25,6 +39,15 @@ vi.mock('@/store/modules/intelligenceMode', () => ({
 }));
 vi.mock('@/store/modules/sleepTimer', () => ({ useSleepTimerStore: () => ({}) }));
 vi.mock('@/utils', () => ({ getImgUrl: (url: string) => url }));
+vi.mock('@/utils/linearColor', () => ({
+  getImageLinearBackground: async () => ({ backgroundColor: '', primaryColor: '' })
+}));
+vi.mock('@/services/SongSourceConfigManager', () => ({
+  SongSourceConfigManager: { clearTriedSources: vi.fn() }
+}));
+vi.mock('@/store/modules/playHistory', () => ({
+  usePlayHistoryStore: () => ({ addMusic: vi.fn() })
+}));
 
 const makeSong = (id: number): SongResult =>
   ({
@@ -166,5 +189,75 @@ describe('single-song queue preference (#766)', () => {
 
     expect(queue.playList[0].playMusicUrl).toBe('https://example.com/one.mp3');
     expect(mocks.preload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('playback failure retry (#799)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    vi.stubGlobal('document', { title: '' });
+    vi.stubGlobal('window', { dispatchEvent: mocks.dispatchEvent });
+    setActivePinia(createPinia());
+    mocks.getSongDetail.mockImplementation(async (song) => ({
+      ...song,
+      playMusicUrl: `https://example.com/${song.id}.mp3`
+    }));
+    mocks.audio.play.mockResolvedValue(undefined);
+    mocks.audio.getCurrentSound.mockReturnValue(null);
+    mocks.audio.getCurrentTrack.mockReturnValue(null);
+    mocks.preload.mockResolvedValue('');
+  });
+
+  afterEach(() => {
+    usePlaylistStore().setPlayList([]);
+    usePlayerCoreStore().handlePause();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('cancels the scheduled skip when the user retries the failed song', async () => {
+    const queue = usePlaylistStore();
+    const core = usePlayerCoreStore();
+    const songs = [makeSong(1), makeSong(2), makeSong(3)];
+    core.playMusic = songs[0];
+    queue.setPlayList(songs);
+    mocks.getSongDetail.mockRejectedValueOnce(new Error('Source unavailable'));
+
+    expect(await queue.nextPlay()).toBe(false);
+    expect(await queue.setPlay(songs[1])).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(core.playMusic.id).toBe(songs[1].id);
+    expect(core.isPlay).toBe(true);
+    expect(queue.playListIndex).toBe(1);
+    expect(mocks.audio.play).toHaveBeenCalledTimes(1);
+    expect(mocks.audio.play.mock.calls[0][0]).toBe('https://example.com/2.mp3');
+  });
+
+  it('does not let a stale skip interrupt a retry still resolving its URL', async () => {
+    const queue = usePlaylistStore();
+    const core = usePlayerCoreStore();
+    const songs = [makeSong(1), makeSong(2), makeSong(3)];
+    core.playMusic = songs[0];
+    queue.setPlayList(songs);
+    mocks.getSongDetail.mockRejectedValueOnce(new Error('Source unavailable'));
+    expect(await queue.nextPlay()).toBe(false);
+
+    const { promise, resolve } = Promise.withResolvers<SongResult>();
+    mocks.getSongDetail.mockReturnValueOnce(promise);
+    const retry = queue.setPlay(songs[1]);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(core.playMusic.id).toBe(songs[1].id);
+    expect(core.playMusic.playLoading).toBe(true);
+
+    resolve({ ...songs[1], playMusicUrl: 'https://example.com/retried.mp3' });
+    expect(await retry).toBe(true);
+    expect(core.playMusic.id).toBe(songs[1].id);
+    expect(queue.playListIndex).toBe(1);
+    expect(mocks.audio.play).toHaveBeenCalledTimes(1);
+    expect(mocks.audio.play.mock.calls[0][0]).toBe('https://example.com/retried.mp3');
   });
 });

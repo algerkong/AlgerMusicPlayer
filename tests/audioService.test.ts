@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SongResult } from '@/types/music';
 
+const mocks = vi.hoisted(() => ({ isElectron: false }));
+
 vi.mock('@/utils', () => ({
-  isElectron: false,
+  get isElectron() {
+    return mocks.isElectron;
+  },
   getImgUrl: (url: string) => url
 }));
 
@@ -15,6 +19,7 @@ class TestAudio extends EventTarget {
   duration = 180;
   paused = true;
   ended = false;
+  volume = 1;
   error: { code: number; message: string } | null = null;
   load = vi.fn();
   play = vi.fn(async () => {
@@ -44,6 +49,99 @@ class TestAudio extends EventTarget {
   }
 }
 
+class TestAudioParam {
+  constructor(public value: number) {}
+
+  cancelScheduledValues(): void {}
+
+  setValueAtTime(value: number): void {
+    this.value = value;
+  }
+}
+
+class TestAudioNode {
+  outputs = new Set<TestAudioNode>();
+  type = '';
+  frequency = { value: 0 };
+  Q = { value: 1 };
+  gain: TestAudioParam;
+
+  constructor(
+    readonly kind: 'source' | 'filter' | 'gain' | 'destination',
+    readonly context?: TestAudioContext
+  ) {
+    this.gain = new TestAudioParam(kind === 'gain' ? 1 : 0);
+  }
+
+  connect(target: TestAudioNode): TestAudioNode {
+    if (!target) throw new TypeError('Missing audio destination');
+    if (this.kind === 'filter' && this.context?.failFilterConnections) {
+      throw new Error('EQ connection failed');
+    }
+    this.outputs.add(target);
+    return target;
+  }
+
+  disconnect(): void {
+    this.outputs.clear();
+  }
+}
+
+class TestAudioContext extends EventTarget {
+  static instances: TestAudioContext[] = [];
+  static boundAudio = new WeakSet<TestAudio>();
+  static failFilterCreation = false;
+
+  state = 'running';
+  currentTime = 0;
+  destination = new TestAudioNode('destination');
+  source = new TestAudioNode('source');
+  failFilterConnections = false;
+  private audio: TestAudio | null = null;
+
+  constructor() {
+    super();
+    TestAudioContext.instances.push(this);
+  }
+
+  createMediaElementSource(audio: TestAudio): TestAudioNode {
+    if (TestAudioContext.boundAudio.has(audio)) {
+      throw new DOMException('Audio element already bound', 'InvalidStateError');
+    }
+    TestAudioContext.boundAudio.add(audio);
+    this.audio = audio;
+    return this.source;
+  }
+
+  createGain(): TestAudioNode {
+    return new TestAudioNode('gain', this);
+  }
+
+  createBiquadFilter(): TestAudioNode {
+    if (TestAudioContext.failFilterCreation) throw new Error('EQ initialization failed');
+    return new TestAudioNode('filter', this);
+  }
+
+  async resume(): Promise<void> {
+    this.state = 'running';
+  }
+
+  async close(): Promise<void> {
+    this.state = 'closed';
+  }
+
+  outputVolume(): number {
+    // Flat EQ passes the signal unchanged; sum all audible paths to the destination.
+    const level = (node: TestAudioNode): number => {
+      if (node === this.destination) return 1;
+      let output = 0;
+      for (const target of node.outputs) output += level(target);
+      return output * (node.kind === 'gain' ? node.gain.value : 1);
+    };
+    return (this.audio?.volume ?? 0) * level(this.source);
+  }
+}
+
 const makeSong = (id: string | number, url: string): SongResult =>
   ({
     id,
@@ -63,7 +161,12 @@ describe('audio loading ownership (#769)', () => {
     vi.resetModules();
     vi.useFakeTimers();
     TestAudio.instances = [];
+    mocks.isElectron = false;
+    TestAudioContext.instances = [];
+    TestAudioContext.boundAudio = new WeakSet();
+    TestAudioContext.failFilterCreation = false;
     vi.stubGlobal('Audio', TestAudio);
+    vi.stubGlobal('AudioContext', TestAudioContext);
     vi.stubGlobal('MediaError', { MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
     vi.stubGlobal('navigator', {});
     vi.stubGlobal('window', { addEventListener: vi.fn() });
@@ -238,5 +341,84 @@ describe('audio loading ownership (#769)', () => {
     expect(audio.currentTime).toBe(audio.duration);
     service.seek(-10);
     expect(audio.currentTime).toBe(0);
+  });
+
+  describe('volume safety (#799)', () => {
+    it('applies the selected volume only once when EQ initializes', async () => {
+      mocks.isElectron = true;
+      service.setVolume(0.01);
+      const song = makeSong(1, 'https://example.com/song.mp3');
+      const playback = service.play(song.playMusicUrl!, song);
+      audio.ready();
+      await playback;
+      const context = TestAudioContext.instances[0];
+
+      expect(context.outputVolume()).toBeCloseTo(0.01, 8);
+      service.setEQEnabled(false);
+      expect(context.outputVolume()).toBeCloseTo(0.01, 8);
+      service.setEQEnabled(true);
+      expect(context.outputVolume()).toBeCloseTo(0.01, 8);
+    });
+
+    it('keeps volume and mute effective when EQ rewiring falls back', async () => {
+      mocks.isElectron = true;
+      const song = makeSong(1, 'https://example.com/song.mp3');
+      const playback = service.play(song.playMusicUrl!, song);
+      audio.ready();
+      await playback;
+      const context = TestAudioContext.instances[0];
+      service.setVolume(0.01);
+      context.failFilterConnections = true;
+      service.setEQEnabled(true);
+
+      expect(context.outputVolume()).toBeCloseTo(0.01, 8);
+      service.setVolume(0);
+      expect(context.outputVolume()).toBe(0);
+      service.setVolume(0.02);
+      expect(context.outputVolume()).toBeCloseTo(0.02, 8);
+      context.failFilterConnections = false;
+      service.setEQEnabled(false);
+      service.setEQEnabled(true);
+      expect(context.outputVolume()).toBeCloseTo(0.02, 8);
+    });
+
+    it('preserves a bound media source when EQ initialization fails', async () => {
+      mocks.isElectron = true;
+      TestAudioContext.failFilterCreation = true;
+      service.setVolume(0.01);
+      const first = makeSong(1, 'https://example.com/first.mp3');
+      const firstPlayback = service.play(first.playMusicUrl!, first);
+      audio.ready();
+      await firstPlayback;
+      const context = TestAudioContext.instances[0];
+      expect(context.outputVolume()).toBeCloseTo(0.01, 8);
+
+      TestAudioContext.failFilterCreation = false;
+      service.stop();
+      const second = makeSong(2, 'https://example.com/second.mp3');
+      const secondPlayback = service.play(second.playMusicUrl!, second);
+      audio.ready();
+      await secondPlayback;
+
+      expect(service.getCurrentTrack()?.id).toBe(second.id);
+      expect(context.outputVolume()).toBeCloseTo(0.01, 8);
+    });
+
+    it('retains low volume when a failed source is replaced', async () => {
+      mocks.isElectron = true;
+      service.setVolume(0.01);
+      const failed = makeSong(1, 'https://example.com/failed.mp3');
+      const failedPlayback = service.play(failed.playMusicUrl!, failed).catch((error) => error);
+      audio.fail(4);
+      expect(await failedPlayback).toBeInstanceOf(Error);
+
+      const next = makeSong(2, 'https://example.com/next.mp3');
+      const playback = service.play(next.playMusicUrl!, next);
+      audio.ready();
+      await playback;
+
+      expect(service.getCurrentTrack()?.id).toBe(next.id);
+      expect(TestAudioContext.instances[0].outputVolume()).toBeCloseTo(0.01, 8);
+    });
   });
 });
