@@ -11,9 +11,20 @@ import type { MusicSourcePlugin, PluginMediaSource } from '@/types/musicSourcePl
 
 export type MusicSourceKind = 'builtin' | 'plugin';
 
+/** 候选地址的校验结论：可播且时长与歌曲信息对得上才算通过 */
+export type MediaVerdict =
+  { media: PluginMediaSource } | { media: null; reason: 'invalid-url' | 'duration-mismatch' };
+
+export type MediaVerifier = (media: PluginMediaSource) => Promise<MediaVerdict>;
+
 export type ResolveCallOptions = {
   /** 下载场景：netease provider 切换 VIP 下载口 */
   isDownload?: boolean;
+  /**
+   * 有多个候选（搜索结果、音质档、子音源）的 provider 用它逐个校验，返回第一个通过的。
+   * resolver 对 provider 的返回值还会再校验一次；同一地址的结论有记忆，不会重复请求。
+   */
+  verify?: MediaVerifier;
 };
 
 export type MusicSourceProvider = {

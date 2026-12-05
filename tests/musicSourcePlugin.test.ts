@@ -18,6 +18,7 @@ import {
   parseMusicSourcePluginMeta,
   sanitizeMusicSourcePlatform
 } from '../src/renderer/utils/musicSourcePlugin';
+import { isSongDurationMatched, rankMusicFreeMatches } from '../src/renderer/utils/songMatch';
 import {
   buildPluginMediaUrl,
   parsePluginMediaUrl,
@@ -191,6 +192,104 @@ describe('plugin source key helpers', () => {
     expect(isMusicSourcePluginKey('gdmusic')).toBe(false);
     expect(getMusicSourcePluginId(key)).toBe('abc123');
     expect(getMusicSourcePluginId('gdmusic')).toBe('gdmusic');
+  });
+});
+
+describe('rankMusicFreeMatches', () => {
+  const target = {
+    id: '1974443814',
+    title: '我记得',
+    artists: ['赵雷'],
+    album: '署前街少年',
+    duration: 329
+  };
+  const rankedIds = (candidates: Array<Record<string, unknown>>, to = target) =>
+    rankMusicFreeMatches(candidates, to).map((item) => item.id);
+
+  it('同名同歌手的多个版本：时长对得上的在前，其次专辑相同，现场与翻唱不要', () => {
+    expect(
+      rankedIds([
+        { id: 'live', title: '我记得 (Live版)', artist: '赵雷', album: '没有信号 LIVE' },
+        { id: 'cover', title: '我记得（Cover 赵雷）', artist: '赵雷', album: '' },
+        { id: 'unknown', title: '我记得', artist: '赵雷', album: '' },
+        { id: 'album', title: '我记得', artist: '赵雷', album: '署前街少年' },
+        { id: 'single', title: '我记得', artist: '赵雷', album: '', duration: 330 },
+        { id: 'studio', title: '我记得', artist: '赵雷', album: '署前街少年', duration: 329 }
+      ])
+    ).toEqual(['studio', 'single', 'album', 'unknown']);
+  });
+
+  it('条目自带的时长对不上就不要，毫秒单位的时长照常比对', () => {
+    expect(
+      rankedIds([
+        { id: 'concert', title: '我记得', artist: '赵雷', album: '署前街少年', duration: 385 },
+        { id: 'clip', title: '我记得', artist: '赵雷', album: '署前街少年', duration: 60 },
+        { id: 'ms', title: '我记得', artist: '赵雷', album: '', duration: 329891 }
+      ])
+    ).toEqual(['ms']);
+  });
+
+  it('歌手对不上、只有伴奏或歌名只是包含关系时不匹配', () => {
+    expect(
+      rankedIds([
+        { id: 1, title: '我记得', artist: '赵广瑞', album: '赵雷2026北京鸟巢' },
+        { id: 2, title: '我记得 (伴奏)', artist: '赵雷', album: '署前街少年' },
+        { id: 3, title: '我记得你', artist: '赵雷', album: '' },
+        { id: 4, title: '我记得', album: '' }
+      ])
+    ).toEqual([]);
+  });
+
+  it('括号备注、连字符附注、合作歌手与歌手别名写法不同仍算同一首', () => {
+    expect(
+      rankedIds([
+        { id: 'kw', title: '我记得 (电视剧《小城》插曲)', artist: '赵雷&乐队', album: '' },
+        { id: 'note', title: '我记得-《小城》网络电影插曲', artist: '赵雷', album: '' }
+      ])
+    ).toEqual(['kw', 'note']);
+    expect(
+      rankedIds([{ id: 'alias', title: '起风了', artist: '买辣椒也用券', album: '起风了' }], {
+        ...target,
+        title: '起风了',
+        artists: ['冯沁苑(买辣椒也用券)']
+      })
+    ).toEqual(['alias']);
+  });
+
+  it('ID 相同的条目排最前（插件与歌曲同平台）', () => {
+    expect(
+      rankedIds([
+        { id: 3436880847, title: '我记得', artist: '赵雷', album: '署前街少年', duration: 329 },
+        { id: 1974443814, title: '我记得', artist: 'Zhao Lei', album: '' }
+      ])
+    ).toEqual([1974443814, 3436880847]);
+  });
+
+  it('原曲本身是现场版时只接受现场版', () => {
+    expect(
+      rankedIds(
+        [
+          { id: 'studio', title: '我记得', artist: '赵雷', album: '署前街少年' },
+          { id: 'live', title: '我记得 (Live)', artist: '赵雷', album: '没有信号 LIVE' }
+        ],
+        { ...target, title: '我记得 (Live)', album: '' }
+      )
+    ).toEqual(['live']);
+  });
+});
+
+describe('isSongDurationMatched', () => {
+  it('同一录音的秒级误差算对得上', () => {
+    expect(isSongDurationMatched(269.4, 269)).toBe(true);
+    expect(isSongDurationMatched(267.5, 269)).toBe(true);
+  });
+
+  it('试听片段、另一个版本、读不出时长都算对不上', () => {
+    expect(isSongDurationMatched(30, 269)).toBe(false);
+    expect(isSongDurationMatched(60.1, 269)).toBe(false);
+    expect(isSongDurationMatched(281, 269)).toBe(false);
+    expect(isSongDurationMatched(Number.POSITIVE_INFINITY, 269)).toBe(false);
+    expect(isSongDurationMatched(Number.NaN, 269)).toBe(false);
   });
 });
 

@@ -2,22 +2,30 @@
  * 统一音源解析器（重构后的唯一解析管线）
  *
  * resolveSong：按注册表顺序逐 provider 尝试，单步预算 + 整链预算，
- * 失败缓存跳过，统一校验与 API 端点二次解析，返回 attempts 归因。
+ * 失败缓存跳过，统一校验（可播 + 时长与歌曲信息一致）与 API 端点二次解析，
+ * 返回 attempts 归因。
  * 取代旧的「getSongUrl 内联降级链 + MusicParser 策略工厂」双轨编排。
  */
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useSettingsStore } from '@/store';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
+import { getSongDurationSeconds, isSongDurationMatched } from '@/utils/songMatch';
 
-import { buildPluginMediaUrl, validatePluginMediaSource } from '../../../shared/musicSourcePlugin';
+import {
+  buildPluginMediaUrl,
+  type PluginMediaSource,
+  validatePluginMediaSource
+} from '../../../shared/musicSourcePlugin';
 import { inferPluginAudioFormat, qualityToBitrate } from '../musicSourcePluginProtocol';
 import { MusicResolveCache } from './cache';
+import { probeMediaDuration } from './mediaProbe';
 import { useMusicSourceRegistry } from './registry';
-import type { ResolveAttempt, ResolveSongResult } from './types';
+import type { MediaVerdict, MediaVerifier, ResolveAttempt, ResolveSongResult } from './types';
 
 const STAGE_BUDGET_MS = 15_000;
 const CHAIN_BUDGET_MS = 30_000;
+const PROBE_TIMEOUT_MS = 8_000;
 
 export type ResolveSongOptions = {
   /** 歌曲级音源覆盖（缺省取全局启用集合） */
@@ -29,20 +37,23 @@ export type ResolveSongOptions = {
   force?: boolean;
 };
 
-// ─── 命中 URL 轻量验证（生态实测：LX 源近半返回端点/外链/失效链） ─────────
+// ─── 命中地址校验（生态实测：LX 源近半返回端点/外链/失效链） ─────────────
 
 /**
- * 验证 provider 命中的 URL 真的可播，再允许它进入缓存与播放链路。
+ * 用 Range 请求确认 URL 返回的是音频，并换成最终的音频地址：
+ * 跟随重定向后的地址，或 JSON 端点里的真实地址。
  *
  * 99 份真实语料实测的命中形态：audio 直链（多数）、PHP/JSON 端点（需二次
- * 请求提取）、163 outer 外链（可能 302 到音频或返回 HTML）、失效端点
- * （403/404）。不验证的话坏 URL 会进缓存，到播放时才炸、且该源被误判成功。
+ * 请求提取）、163 outer 外链（可能 302 到音频或返回 HTML）、失效端点（403/404）。
  *
  * 判定（Range 0-8191 轻量探测，经主进程绕过 CORS）：
- *  - 2xx/206 + audio|octet-stream|video|mpeg → 直链可用
+ *  - 2xx/206 + audio|octet-stream|video|mpeg → 可用，返回重定向后的最终地址
  *  - 2xx + JSON → 提取内层 url 字段再验一层（限深 2，防循环）
- *  - 其余（HTML 错误页 / 403 / 404 / 5xx）→ 该源判失败，自动降级
+ *  - 其余（HTML 错误页 / 403 / 404 / 5xx）→ 不可用
  * 非 Electron 环境（Web 版）无主进程桥，乐观放行。
+ *
+ * 必须返回最终地址：跳转型端点每次请求可能跳到不同的文件（实测同一个地址
+ * 有时给完整版、有时给 12 秒片段），只有把校验过的那个文件地址交给播放器才算数。
  */
 const verifyMediaUrl = async (
   url: string,
@@ -69,7 +80,7 @@ const verifyMediaUrl = async (
 
     const contentType = String(response?.headers?.['content-type'] || '');
     if (/audio\/|octet-stream|video\/|mpeg/i.test(contentType)) {
-      return url;
+      return typeof response.url === 'string' && response.url ? response.url : url;
     }
 
     // JSON 端点：提取内层真实 URL 再验一层
@@ -86,6 +97,67 @@ const verifyMediaUrl = async (
   } catch {
     return null;
   }
+};
+
+const INVALID_URL: MediaVerdict = { media: null, reason: 'invalid-url' };
+
+/**
+ * 校验 provider 命中的地址，通过后才允许进入缓存与播放链路：
+ * 必须能播，且实际时长与歌曲信息里的时长对得上。
+ *
+ * 时长对不上的地址是另一首歌、另一个版本或试听片段。不校验的话它会被当成解析成功
+ * 直接播放并写入缓存，排在后面的音源再也轮不到。
+ *
+ * 时长用 audio 元素量，量的是换成最终地址之后的那个文件。
+ * 歌曲信息里没有时长时无从比对，只做可播校验。
+ */
+const verifyMedia = async (
+  raw: PluginMediaSource,
+  expectedSeconds: number
+): Promise<MediaVerdict> => {
+  const source = validatePluginMediaSource(raw);
+  if (!source) return INVALID_URL;
+
+  const url = await verifyMediaUrl(source.url, source.headers);
+  const media = url ? validatePluginMediaSource({ ...source, url }) : null;
+  if (!media) return INVALID_URL;
+  if (expectedSeconds <= 0) return { media };
+
+  const actualSeconds = await probeMediaDuration(
+    buildPluginMediaUrl(media.url, media.headers),
+    PROBE_TIMEOUT_MS
+  );
+  if (typeof actualSeconds !== 'number') return INVALID_URL;
+
+  if (!isSongDurationMatched(actualSeconds, expectedSeconds)) {
+    console.warn(
+      `[resolver] 时长对不上，已拒绝: 实际 ${actualSeconds.toFixed(1)}s / 应为 ${expectedSeconds.toFixed(1)}s`,
+      media.url.slice(0, 80)
+    );
+    return { media: null, reason: 'duration-mismatch' };
+  }
+  return { media };
+};
+
+/** 一次解析内共用的校验器：同一地址只校验一次（provider 预校验过的，resolver 复核时直接取结论） */
+const createMediaVerifier = (song: SongResult): MediaVerifier => {
+  const expectedSeconds = getSongDurationSeconds(song);
+  const verdicts = new Map<string, Promise<MediaVerdict>>();
+
+  return (raw) => {
+    const key = buildPluginMediaUrl(raw.url, raw.headers);
+    let verdict = verdicts.get(key);
+    if (!verdict) {
+      verdict = verifyMedia(raw, expectedSeconds);
+      verdicts.set(key, verdict);
+      const pending = verdict;
+      // 端点被换成内层地址后，provider 返回的是内层地址，同样要能命中
+      void pending.then(({ media }) => {
+        if (media) verdicts.set(buildPluginMediaUrl(media.url, media.headers), pending);
+      });
+    }
+    return verdict;
+  };
 };
 
 // ─── 主入口 ──────────────────────────────────────────────────────────────
@@ -150,6 +222,7 @@ export const resolveSong = async (
   const attempts: ResolveAttempt[] = [];
   const chainStart = Date.now();
   const chainDeadline = chainStart + CHAIN_BUDGET_MS;
+  const verify = createMediaVerifier(song);
 
   for (const provider of candidates) {
     const stageStart = Date.now();
@@ -170,7 +243,7 @@ export const resolveSong = async (
 
     try {
       const raw = await withTimeout(
-        provider.resolve(song, quality, { isDownload: options.isDownload }),
+        provider.resolve(song, quality, { isDownload: options.isDownload, verify }),
         STAGE_BUDGET_MS
       );
       if (!raw) {
@@ -184,20 +257,20 @@ export const resolveSong = async (
         continue;
       }
 
-      // 验证也纳入单步预算：失效端点/HTML 页当场判失败降级，不进缓存
-      const resolvedUrl = await withTimeout(verifyMediaUrl(raw.url, raw.headers), STAGE_BUDGET_MS);
-      const media = resolvedUrl ? validatePluginMediaSource({ ...raw, url: resolvedUrl }) : null;
-      if (!media) {
+      // 校验也纳入单步预算：失效端点/HTML 页/时长对不上当场判失败降级，不进缓存
+      const verdict = await withTimeout(verify(raw), STAGE_BUDGET_MS);
+      if (!verdict.media) {
         attempts.push({
           providerKey: provider.key,
           ok: false,
           reason: 'no-source',
-          detail: 'invalid-url',
+          detail: verdict.reason,
           costMs: Date.now() - stageStart
         });
         MusicResolveCache.addFailedCache(songId, provider.key);
         continue;
       }
+      const media = verdict.media;
 
       attempts.push({ providerKey: provider.key, ok: true, costMs: Date.now() - stageStart });
       const result: ResolveSongResult = {

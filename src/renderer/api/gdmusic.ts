@@ -1,6 +1,8 @@
 import axios from 'axios';
 
+import type { MediaVerifier } from '@/services/musicSource/types';
 import type { MusicSourceType } from '@/types/music';
+import { normalizeSongText as normalizeText } from '@/utils/songMatch';
 
 /**
  * GD音乐台解析服务
@@ -30,13 +32,15 @@ export interface ParsedMusicResult {
  * @param data 音乐数据，包含名称和艺术家信息
  * @param quality 音质设置
  * @param timeout 超时时间(毫秒)，默认15000ms
+ * @param verify 校验解析出的地址（可播、时长对得上）；不通过就换下一个音源
  * @returns 解析后的音乐URL及相关信息
  */
 export const parseFromGDMusic = async (
   id: number,
   data: any,
   quality: string = '999',
-  timeout: number = 15000
+  timeout: number = 15000,
+  verify?: MediaVerifier
 ): Promise<ParsedMusicResult | null> => {
   // 创建一个超时Promise
   const timeoutPromise = new Promise<null>((_, reject) => {
@@ -90,12 +94,18 @@ export const parseFromGDMusic = async (
               quality
             );
             if (result) {
+              const url = result.url.replace(/\\/g, '');
+              const media = verify ? (await verify({ url })).media : { url };
+              if (!media) {
+                console.log(`GD音乐台 ${result.source} 解析出的地址未通过校验，换下一个音源`);
+                continue;
+              }
               console.log(`GD音乐台成功通过 ${result.source} 解析音乐!`);
               // 返回符合原API格式的数据
               return {
                 data: {
                   data: {
-                    url: result.url.replace(/\\/g, ''),
+                    url: media.url,
                     br: parseInt(result.br, 10) * 1000 || 320000,
                     size: result.size || 0,
                     md5: '',
@@ -151,18 +161,6 @@ type ExpectedSong = {
 };
 
 const baseUrl = 'https://music-api.gdstudio.xyz/api.php';
-
-/**
- * 归一化文本用于匹配：去掉括号备注（Live/翻唱/伴奏等）、空白与常见标点，转小写
- */
-const normalizeText = (text: string): string => {
-  const stripped = text
-    .toLowerCase()
-    .replace(/[（(【[].*?[)）】\]]/g, '')
-    .replace(/[\s\-—_·・'"‘’“”!！?？.,，。&＆+]/g, '');
-  // 整个歌名都在括号里时退化为仅去标点，避免归一化成空串
-  return stripped || text.toLowerCase().replace(/[\s\-—_·・'"‘’“”!！?？.,，。&＆+]/g, '');
-};
 
 const getCandidateArtistText = (artist: unknown): string => {
   if (Array.isArray(artist)) {

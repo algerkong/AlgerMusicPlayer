@@ -86,8 +86,14 @@ export const gdmusicProvider: MusicSourceProvider = {
   color: '#4285f4',
   builtin: true,
   available: true,
-  resolve: async (song: SongResult, _quality: string) => {
-    const result = await parseFromGDMusic(song.id as number, song, '999');
+  resolve: async (song: SongResult, _quality: string, options) => {
+    const result = await parseFromGDMusic(
+      song.id as number,
+      song,
+      '999',
+      undefined,
+      options?.verify
+    );
     const url = extractLegacyUrl(result);
     return url ? toMediaSource(url) : null;
   }

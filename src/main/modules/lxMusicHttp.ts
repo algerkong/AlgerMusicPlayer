@@ -23,6 +23,8 @@ interface LxHttpRequest {
 
 interface LxHttpResponse {
   statusCode: number;
+  /** 跟随重定向后的最终地址 */
+  url: string;
   headers: Record<string, string | string[]>;
   body: any;
 }
@@ -151,6 +153,7 @@ export const initLxMusicHttp = () => {
 
         const result: LxHttpResponse = {
           statusCode: response.status,
+          url: response.url,
           headers,
           body: parsedBody
         };

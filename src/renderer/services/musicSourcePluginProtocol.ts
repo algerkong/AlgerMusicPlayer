@@ -46,6 +46,12 @@ export const getPluginQuality = (quality: string, dialect: MusicSourcePluginDial
   return quality || 'exhigh';
 };
 
+/**
+ * 平台名或插件名表明它直接认网易云歌曲 ID 的 MusicFree 插件。
+ * 其余插件的 ID 属于各自平台，必须先用插件自己的 search 找到对应条目。
+ */
+export const NETEASE_PLUGIN_PLATFORM = /网易|netease|163/i;
+
 export const inferPluginAudioFormat = (url: string, br?: number): string => {
   const extension = /\.(flac|mp3|m4a|aac|ogg|wav|webm)(?:\?|$)/i.exec(url)?.[1];
   if (extension) return extension.toLowerCase();

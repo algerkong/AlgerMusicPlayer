@@ -14,12 +14,18 @@ import type {
   PluginMediaSource
 } from '@/types/musicSourcePlugin';
 import { parseMusicFreeVars, parseMusicSourcePluginMeta } from '@/utils/musicSourcePlugin';
+import { getSongDurationSeconds, rankMusicFreeMatches } from '@/utils/songMatch';
 
 import {
   getMusicFreeQualityLadder,
   inferPluginAudioFormat,
+  NETEASE_PLUGIN_PLATFORM,
   validatePluginMediaSource
 } from '../musicSourcePluginProtocol';
+import type { MediaVerifier } from './types';
+
+/** 搜索匹配到多个条目时最多逐个尝试的数量 */
+const MAX_SEARCH_CANDIDATES = 3;
 
 type WorkerInitializeMessage = {
   type: 'initialize';
@@ -44,9 +50,7 @@ type WorkerHttpResponseMessage = {
 };
 
 type RunnerToWorkerMessage =
-  | WorkerInitializeMessage
-  | WorkerInvokeMessage
-  | WorkerHttpResponseMessage;
+  WorkerInitializeMessage | WorkerInvokeMessage | WorkerHttpResponseMessage;
 
 export type SandboxPluginRuntime = {
   platform?: string;
@@ -358,10 +362,55 @@ export class PluginSandboxRunner {
   }
 
   /**
+   * 用插件自己的 search 找到与歌曲对应的条目，最可能的在前。MusicFree 协议里
+   * getMediaSource 的入参本来就是该插件 search 产出的条目，带着它那个平台的 ID 和私有字段。
+   */
+  private async searchMusicFreeItems(
+    song: SongResult,
+    runtime: SandboxPluginRuntime
+  ): Promise<Array<Record<string, unknown>>> {
+    if (!runtime.methods.includes('search')) return [];
+
+    const artists = (song.ar || song.artists || []).flatMap((artist) =>
+      artist?.name ? [artist.name] : []
+    );
+    try {
+      const result = (await this.invoke('search', [
+        [song.name, artists[0]].filter(Boolean).join(' '),
+        1,
+        'music'
+      ])) as { data?: unknown } | null;
+      if (!Array.isArray(result?.data)) return [];
+
+      return (
+        rankMusicFreeMatches(result.data as Array<Record<string, unknown>>, {
+          id: String(song.id),
+          title: song.name || '',
+          artists,
+          album: song.al?.name || song.album?.name || '',
+          duration: getSongDurationSeconds(song)
+        })
+          .slice(0, MAX_SEARCH_CANDIDATES)
+          // MusicFree 宿主会给 search 结果补上 platform，部分插件的 getMediaSource 会读它
+          .map((item) => ({ platform: runtime.platform, ...item }))
+      );
+    } catch (error) {
+      console.warn(`[MusicSource:${this.plugin.name}] search failed`, error);
+      return [];
+    }
+  }
+
+  /**
    * 统一解析入口：SongResult + 音质 → 校验过的 MediaSource。
    * 方言差异（条目形状/ctx 注入/音质档位）已由 worker 适配层处理。
+   *
+   * @param verify 逐个校验候选地址（可播、时长对得上），不通过就换下一档音质或下一个搜索条目
    */
-  async getMediaSource(song: SongResult, quality: string): Promise<PluginMediaSource | null> {
+  async getMediaSource(
+    song: SongResult,
+    quality: string,
+    verify?: MediaVerifier
+  ): Promise<PluginMediaSource | null> {
     const runtime = await this.initialize();
     if (!runtime.methods.includes('getMediaSource')) return null;
 
@@ -369,15 +418,28 @@ export class PluginSandboxRunner {
     const songPlatform = song.source || 'netease';
 
     if (this.plugin.dialect === 'musicfree') {
-      const item = toMusicFreeItem(song, songPlatform);
+      // 歌曲 ID 是网易云的。其他平台（酷我/QQ/酷狗…）的插件会把它当成自己平台的 ID，
+      // 取回另一首歌或直接报错，所以先用插件自己的 search 换成它的条目。
+      const items = NETEASE_PLUGIN_PLATFORM.test(`${runtime.platform ?? ''} ${this.plugin.name}`)
+        ? [toMusicFreeItem(song, songPlatform)]
+        : await this.searchMusicFreeItems(song, runtime);
+
       let lastError: unknown = null;
-      for (const candidateQuality of getMusicFreeQualityLadder(quality)) {
-        try {
-          const result = await this.invoke('getMediaSource', [item, candidateQuality]);
-          const media = adaptRawMediaSource(result);
-          if (media) return media;
-        } catch (error) {
-          lastError = error;
+      for (const item of items) {
+        for (const candidateQuality of getMusicFreeQualityLadder(quality)) {
+          try {
+            const media = adaptRawMediaSource(
+              await this.invoke('getMediaSource', [item, candidateQuality])
+            );
+            if (!media) continue;
+            if (!verify) return media;
+
+            // 没通过就换下一档音质：高音质档给试听片段、低音质档给完整版的源很常见
+            const verdict = await verify(media);
+            if (verdict.media) return verdict.media;
+          } catch (error) {
+            lastError = error;
+          }
         }
       }
       if (lastError) console.warn(`[MusicSource:${this.plugin.name}]`, lastError);
