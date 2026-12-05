@@ -1,3 +1,4 @@
+import type { FlacTags } from 'flac-tagger';
 import * as mm from 'music-metadata';
 
 type DownloadTagPatch = Parameters<typeof mm.updateFile>[1];
@@ -12,6 +13,17 @@ type DownloadTagInfo = {
     artists?: Array<{ name?: string }>;
   };
   ar?: Array<{ name?: string }>;
+};
+
+/** 下载歌曲要写入文件的标签，与具体容器格式无关。 */
+export type DownloadTags = {
+  title?: string;
+  artist: string;
+  album: string;
+  track?: number;
+  year?: string;
+  cover?: { mime: string; data: Buffer };
+  lyrics?: string;
 };
 
 /** ID3 SYLT / music-metadata 的毫秒时间戳格式 */
@@ -32,7 +44,7 @@ export function getDownloadArtistNames(info: DownloadTagInfo | null | undefined)
 /**
  * 按文件头判断封面 MIME。封面未经缩放时保留源站原图，可能是 PNG。
  */
-export function getCoverMime(coverImageBuffer: Buffer): string {
+function getCoverMime(coverImageBuffer: Buffer): string {
   return coverImageBuffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
     ? 'image/png'
     : 'image/jpeg';
@@ -59,48 +71,62 @@ function formatLrcTimestamp(milliseconds: number): string {
 }
 
 /**
- * 将下载歌曲信息映射为 music-metadata 的通用标签。
- *
- * MP3 写入由其 ID3v2.4 写入器完成：标题、艺术家、专辑艺术家、专辑、音轨号、
- * 日期、歌词和封面都使用通用字段，避免依赖 ID3 原生帧名称。
+ * 将下载歌曲信息整理成待写入的标签。各容器格式的写入器都从这一份数据取值，
+ * 保证 MP3 / FLAC / M4A 等文件里的歌名、歌手、专辑一致。
  */
-export function buildMp3TagPatch(
+export function buildDownloadTags(
   info: DownloadTagInfo | null | undefined,
   artistNames: string,
   taskFilename: string,
   coverImageBuffer: Buffer | null,
   lyricsContent: string
-): DownloadTagPatch {
-  const trackNumber = getTrackNumber(info?.no);
-  const tags: DownloadTagPatch = {
-    title: info?.name,
+): DownloadTags {
+  return {
+    title: info?.name || undefined,
     artist: artistNames,
-    albumartist: artistNames,
     album: info?.al?.name || info?.song?.album?.name || info?.name || taskFilename,
-    track: trackNumber ? { no: trackNumber } : undefined,
-    date: getYear(info?.publishTime)
+    track: getTrackNumber(info?.no),
+    year: getYear(info?.publishTime),
+    cover: coverImageBuffer
+      ? { mime: getCoverMime(coverImageBuffer), data: coverImageBuffer }
+      : undefined,
+    lyrics: lyricsContent || undefined
   };
+}
 
-  if (coverImageBuffer) {
-    tags.picture = [
-      {
-        type: 'Cover (front)',
-        description: 'Album cover',
-        format: getCoverMime(coverImageBuffer),
-        data: coverImageBuffer
-      }
-    ];
-  }
+/**
+ * FLAC 的 Vorbis Comment。没有值的字段不写，避免文件里出现空的 TRACKNUMBER / DATE。
+ */
+export function toFlacTags(tags: DownloadTags): FlacTags {
+  const tagMap: FlacTags['tagMap'] = { ARTIST: tags.artist, ALBUM: tags.album };
+  if (tags.title) tagMap.TITLE = tags.title;
+  if (tags.lyrics) tagMap.LYRICS = tags.lyrics;
+  if (tags.track) tagMap.TRACKNUMBER = String(tags.track);
+  if (tags.year) tagMap.DATE = tags.year;
 
-  if (lyricsContent) {
-    tags.lyrics = {
-      language: 'chi',
-      descriptor: 'Lyrics',
-      text: lyricsContent
-    };
-  }
+  return {
+    tagMap,
+    picture: tags.cover ? { buffer: tags.cover.data, mime: tags.cover.mime } : undefined
+  };
+}
 
-  return tags;
+/**
+ * music-metadata 的通用标签补丁，用于 MP3 / FLAC 以外的容器（M4A、Ogg、Opus 等），
+ * 由它按容器映射到 iTunes 原子或 Vorbis Comment。
+ */
+export function toTagPatch(tags: DownloadTags): DownloadTagPatch {
+  return {
+    title: tags.title,
+    artist: tags.artist,
+    albumartist: tags.artist,
+    album: tags.album,
+    track: tags.track ? { no: tags.track } : undefined,
+    date: tags.year,
+    picture: tags.cover
+      ? [{ type: 'Cover (front)', format: tags.cover.mime, data: tags.cover.data }]
+      : undefined,
+    lyrics: tags.lyrics
+  };
 }
 
 /**

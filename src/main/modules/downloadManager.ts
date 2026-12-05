@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import { app, BrowserWindow, ipcMain, nativeImage, Notification, shell } from 'electron';
 import Store from 'electron-store';
 import { fileTypeFromFile } from 'file-type';
-import { FlacTagMap, writeFlacTags } from 'flac-tagger';
+import { writeFlacTags } from 'flac-tagger';
 import * as fs from 'fs';
 import * as mm from 'music-metadata';
 import * as os from 'os';
@@ -19,11 +19,13 @@ import type {
 import { parsePluginMediaUrl } from '../../shared/musicSourcePlugin';
 import { getStore } from './config';
 import {
-  buildMp3TagPatch,
-  getCoverMime,
+  buildDownloadTags,
   getDownloadArtistNames,
-  readEmbeddedLyrics
+  readEmbeddedLyrics,
+  toFlacTags,
+  toTagPatch
 } from './downloadMetadata';
+import { writeMp3Tags } from './id3Writer';
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -758,47 +760,26 @@ class DownloadManager {
     const info: any = task.songInfo;
     const fileFormat = fileExtension.toLowerCase();
     const artistNames = getDownloadArtistNames(info);
+    const tags = buildDownloadTags(
+      info,
+      artistNames,
+      task.filename,
+      coverImageBuffer,
+      lyricsContent
+    );
 
-    if (['.mp3'].includes(fileFormat)) {
-      try {
-        const tags = buildMp3TagPatch(
-          info,
-          artistNames,
-          task.filename,
-          coverImageBuffer,
-          lyricsContent
-        );
-
-        // 用异步文件写入，避免整文件读写阻塞主进程。
-        // replaceId3 会移除文件里原有的 ID3v2.2/2.3/2.4 与 ID3v1 标签，
-        // 再写入一个完整的 ID3v2.4 标签，覆盖旧标签写作行为。
-        await mm.updateFile(task.tempFilePath, tags, { replaceId3: true });
-      } catch (err) {
-        console.error('Error writing ID3 tags:', err);
+    try {
+      if (fileFormat === '.mp3') {
+        // ID3v2.3 + ID3v1：酷狗等播放器读不了 ID3v2.4（#793）
+        await writeMp3Tags(task.tempFilePath, tags);
+      } else if (fileFormat === '.flac') {
+        await writeFlacTags(toFlacTags(tags), task.tempFilePath);
+      } else {
+        // M4A / Ogg / Opus 等其余容器：此前完全不写标签，导入其他播放器后只剩文件名
+        await mm.updateFile(task.tempFilePath, toTagPatch(tags));
       }
-    } else if (['.flac'].includes(fileFormat)) {
-      try {
-        const tagMap: FlacTagMap = {
-          TITLE: info?.name,
-          ARTIST: artistNames,
-          ALBUM: info?.al?.name || info?.song?.album?.name || info?.name || task.filename,
-          LYRICS: lyricsContent || '',
-          TRACKNUMBER: info?.no ? String(info.no) : '',
-          DATE: info?.publishTime ? new Date(info.publishTime).getFullYear().toString() : ''
-        };
-
-        await writeFlacTags(
-          {
-            tagMap,
-            picture: coverImageBuffer
-              ? { buffer: coverImageBuffer, mime: getCoverMime(coverImageBuffer) }
-              : undefined
-          },
-          task.tempFilePath
-        );
-      } catch (err) {
-        console.error('Error writing FLAC tags:', err);
-      }
+    } catch (err) {
+      console.error(`Error writing ${fileFormat} tags:`, err);
     }
 
     // Move temp to final
