@@ -3,13 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { usePlaylistStore } from '@/store/modules/playlist';
-import type { SongResult } from '@/types/music';
+import type { ILyric, SongResult } from '@/types/music';
 
 const mocks = vi.hoisted(() => ({
   settings: { setData: { singleSongPlayMode: 'replace' } },
   intelligence: { isIntelligenceMode: false, clearIntelligenceMode: vi.fn() },
   getSongDetail: vi.fn(),
   preload: vi.fn(),
+  loadLrc: vi.fn(),
+  colors: vi.fn(),
   audio: {
     play: vi.fn(),
     pause: vi.fn(),
@@ -22,6 +24,34 @@ const mocks = vi.hoisted(() => ({
   dispatchEvent: vi.fn()
 }));
 
+class TestImage {
+  static instances: TestImage[] = [];
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  complete = false;
+  naturalWidth = 0;
+  private url = '';
+
+  constructor() {
+    TestImage.instances.push(this);
+  }
+
+  set src(url: string) {
+    this.url = url;
+    queueMicrotask(() => {
+      this.complete = true;
+      this.naturalWidth = 500;
+      this.onload?.();
+    });
+  }
+
+  get src(): string {
+    return this.url;
+  }
+
+  async decode(): Promise<void> {}
+}
+
 vi.mock('naive-ui', () => ({
   createDiscreteApi: () => ({ message: { error: vi.fn(), warning: vi.fn(), info: vi.fn() } })
 }));
@@ -29,7 +59,7 @@ vi.mock('@/../i18n/renderer', () => ({ default: { global: { t: (key: string) => 
 vi.mock('@/api/music', () => ({ getParsingMusicUrl: vi.fn() }));
 vi.mock('@/hooks/usePlayerHooks', () => ({
   useSongDetail: () => ({ getSongDetail: mocks.getSongDetail }),
-  loadLrc: async () => ({ lrcArray: [], lrcTimeArray: [] })
+  loadLrc: mocks.loadLrc
 }));
 vi.mock('@/services/audioService', () => ({ audioService: mocks.audio }));
 vi.mock('@/services/preloadService', () => ({ preloadService: { load: mocks.preload } }));
@@ -40,7 +70,7 @@ vi.mock('@/store/modules/intelligenceMode', () => ({
 vi.mock('@/store/modules/sleepTimer', () => ({ useSleepTimerStore: () => ({}) }));
 vi.mock('@/utils', () => ({ getImgUrl: (url: string) => url }));
 vi.mock('@/utils/linearColor', () => ({
-  getImageLinearBackground: async () => ({ backgroundColor: '', primaryColor: '' })
+  getImageLinearBackground: mocks.colors
 }));
 vi.mock('@/services/SongSourceConfigManager', () => ({
   SongSourceConfigManager: { clearTriedSources: vi.fn() }
@@ -57,6 +87,21 @@ const makeSong = (id: number): SongResult =>
     picUrl: '',
     lyric: { lrcArray: [{ text: 'Test' }], lrcTimeArray: [0] }
   }) as SongResult;
+
+const lyricsFor = (id: string | number): ILyric => ({
+  lrcArray: [{ text: `Lyrics ${id}`, trText: '', startTime: 1000 }],
+  lrcTimeArray: [1]
+});
+
+beforeEach(() => {
+  TestImage.instances = [];
+  vi.stubGlobal('Image', TestImage);
+  mocks.loadLrc.mockImplementation(async (id) => lyricsFor(id));
+  mocks.colors.mockImplementation(async (url) => ({
+    backgroundColor: `background:${url}`,
+    primaryColor: `primary:${url}`
+  }));
+});
 
 describe('single-song queue preference (#766)', () => {
   beforeEach(() => {
@@ -189,6 +234,188 @@ describe('single-song queue preference (#766)', () => {
 
     expect(queue.playList[0].playMusicUrl).toBe('https://example.com/one.mp3');
     expect(mocks.preload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('upcoming song metadata preloading', () => {
+  const songsFor = (label: string, count = 5): SongResult[] =>
+    Array.from({ length: count }, (_, index) => ({
+      ...makeSong(index + 1),
+      picUrl: `https://example.com/${label}-${index + 1}.jpg`,
+      lyric: undefined
+    }));
+  const flushPreloads = async (): Promise<void> => {
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  const loadedCoverUrls = (): string[] =>
+    TestImage.instances
+      .filter((image) => image.complete && image.naturalWidth > 0)
+      .map((image) => image.src)
+      .sort();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    vi.stubGlobal('document', { title: '' });
+    vi.stubGlobal('window', { dispatchEvent: mocks.dispatchEvent });
+    setActivePinia(createPinia());
+    mocks.getSongDetail.mockImplementation(async (song) => ({
+      ...song,
+      playMusicUrl: `https://example.com/${song.id}.mp3`
+    }));
+    mocks.preload.mockResolvedValue('');
+    mocks.audio.play.mockResolvedValue(undefined);
+    mocks.audio.getCurrentSound.mockReturnValue(null);
+    mocks.audio.getCurrentTrack.mockReturnValue(null);
+  });
+
+  afterEach(() => {
+    usePlaylistStore().setPlayList([]);
+    usePlayerCoreStore().handlePause();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('warms covers and lyrics for the next three songs', async () => {
+    const queue = usePlaylistStore();
+    const songs = songsFor('three');
+    queue.setPlayList(songs);
+    queue.preloadNextSongs(0);
+    await flushPreloads();
+
+    expect(queue.playList.slice(1, 4).map((song) => song.lyric?.lrcArray[0].text)).toEqual([
+      'Lyrics 2',
+      'Lyrics 3',
+      'Lyrics 4'
+    ]);
+    expect(loadedCoverUrls()).toEqual(
+      songs
+        .slice(1, 4)
+        .map((song) => song.picUrl)
+        .sort()
+    );
+    expect(queue.playList[3].backgroundColor).toBe(`background:${songs[3].picUrl}`);
+    expect(queue.playList[4].lyric).toBeUndefined();
+  });
+
+  it('does not wrap a sequential preload past the end of the queue', async () => {
+    const queue = usePlaylistStore();
+    const songs = songsFor('sequential');
+    queue.setPlayList(songs);
+    queue.playListIndex = 3;
+    queue.preloadNextSongs(3);
+    await flushPreloads();
+
+    expect(queue.playList[4].lyric?.lrcArray[0].text).toBe('Lyrics 5');
+    expect(queue.playList[0].lyric).toBeUndefined();
+    expect(loadedCoverUrls()).toEqual([songs[4].picUrl]);
+  });
+
+  it('wraps the preload window in queue order without including the current song', async () => {
+    const queue = usePlaylistStore();
+    const songs = songsFor('wrap');
+    queue.playMode = 2;
+    queue.setPlayList(songs, true, false, true);
+    queue.playListIndex = 4;
+    queue.preloadNextSongs(4);
+    await flushPreloads();
+
+    expect(queue.playList.slice(0, 3).map((song) => song.lyric?.lrcArray[0].text)).toEqual([
+      'Lyrics 1',
+      'Lyrics 2',
+      'Lyrics 3'
+    ]);
+    expect(loadedCoverUrls()).toEqual(
+      songs
+        .slice(0, 3)
+        .map((song) => song.picUrl)
+        .sort()
+    );
+    expect(queue.playList[4].lyric).toBeUndefined();
+  });
+
+  it('makes metadata available before a slow audio URL and keeps it when that URL arrives', async () => {
+    const queue = usePlaylistStore();
+    const song = songsFor('slow', 1)[0];
+    const { promise, resolve } = Promise.withResolvers<SongResult>();
+    mocks.getSongDetail.mockReturnValueOnce(promise);
+    queue.setPlayList([song]);
+    const preload = queue.fetchSongs(0, 1);
+    await flushPreloads();
+
+    expect(queue.playList[0].lyric?.lrcArray[0].text).toBe('Lyrics 1');
+    expect(loadedCoverUrls()).toEqual([song.picUrl]);
+    expect(queue.playList[0].playMusicUrl).toBeUndefined();
+    resolve({ ...song, playMusicUrl: 'https://example.com/ready.mp3' });
+    await preload;
+
+    expect(queue.playList[0].playMusicUrl).toBe('https://example.com/ready.mp3');
+    expect(queue.playList[0].lyric?.lrcArray[0].text).toBe('Lyrics 1');
+    expect(queue.playList[0].backgroundColor).toBe(`background:${song.picUrl}`);
+  });
+
+  it('does not write old metadata into a replacement queue', async () => {
+    const queue = usePlaylistStore();
+    const oldSong = songsFor('stale', 1)[0];
+    const lyrics = Promise.withResolvers<ILyric>();
+    const detail = Promise.withResolvers<SongResult>();
+    mocks.loadLrc.mockReturnValueOnce(lyrics.promise);
+    mocks.getSongDetail.mockReturnValueOnce(detail.promise);
+    queue.setPlayList([oldSong]);
+    const preload = queue.fetchSongs(0, 1);
+    const replacement = songsFor('replacement', 2)[1];
+    queue.setPlayList([replacement]);
+    lyrics.resolve(lyricsFor(oldSong.id));
+    detail.resolve({ ...oldSong, playMusicUrl: 'https://example.com/stale.mp3' });
+    await preload;
+
+    expect(queue.playList[0]).toEqual(replacement);
+    expect(queue.playList[0].lyric).toBeUndefined();
+    expect(queue.playList[0].playMusicUrl).toBeUndefined();
+  });
+
+  it('keeps the newest preload when overlapping URL requests finish out of order', async () => {
+    const queue = usePlaylistStore();
+    const song = songsFor('overlap', 1)[0];
+    const first = Promise.withResolvers<SongResult>();
+    const second = Promise.withResolvers<SongResult>();
+    mocks.getSongDetail.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    queue.setPlayList([song]);
+    const firstPreload = queue.fetchSongs(0, 1);
+    const secondPreload = queue.fetchSongs(0, 1);
+    second.resolve({ ...song, playMusicUrl: 'https://example.com/newest.mp3' });
+    await secondPreload;
+    first.resolve({ ...song, playMusicUrl: 'https://example.com/obsolete.mp3' });
+    await firstPreload;
+
+    expect(queue.playList[0].playMusicUrl).toBe('https://example.com/newest.mp3');
+    expect(queue.playList[0].lyric?.lrcArray[0].text).toBe('Lyrics 1');
+  });
+
+  it('aligns direct playback and preloads metadata before its audio URL resolves', async () => {
+    const queue = usePlaylistStore();
+    const songs = songsFor('early');
+    const core = usePlayerCoreStore();
+    core.playMusic = songs[3];
+    const current = Promise.withResolvers<SongResult>();
+    mocks.getSongDetail.mockImplementation(async (song: SongResult) =>
+      song.id === 1
+        ? current.promise
+        : { ...song, playMusicUrl: `https://example.com/${song.id}.mp3` }
+    );
+    queue.setPlayList(songs);
+    const playback = core.setPlayMusic(songs[0]);
+    await vi.dynamicImportSettled();
+    await flushPreloads();
+
+    expect(queue.playListIndex).toBe(0);
+    expect(core.playMusic.playLoading).toBe(true);
+    expect(queue.playList[3].lyric?.lrcArray[0].text).toBe('Lyrics 4');
+    current.resolve({ ...songs[0], playMusicUrl: 'https://example.com/current.mp3' });
+    expect(await playback).toBe(true);
   });
 });
 

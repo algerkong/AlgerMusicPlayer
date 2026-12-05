@@ -7,10 +7,17 @@
     @mouseenter="handleMouseEnter"
   >
     <div ref="coverImage" class="cover-wrapper" :style="coverTransformStyle">
-      <n-image :src="src" class="cover-image" lazy preview-disabled :object-fit="objectFit" />
+      <n-image
+        :src="src"
+        class="cover-image"
+        preview-disabled
+        :object-fit="objectFit"
+        @load="handleImageSettled"
+        @error="handleImageSettled"
+      />
       <div class="cover-shine" :style="shineStyle"></div>
     </div>
-    <div v-if="loading" class="loading-overlay">
+    <div v-if="imageLoading" class="loading-overlay">
       <i class="ri-loader-4-line loading-icon"></i>
     </div>
     <slot />
@@ -18,11 +25,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 
 interface Props {
   src: string;
-  loading?: boolean;
   maxTilt?: number;
   scale?: number;
   shineIntensity?: number;
@@ -31,7 +37,6 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  loading: false,
   maxTilt: 12,
   scale: 1.03,
   shineIntensity: 0.25,
@@ -45,6 +50,7 @@ const coverImage = ref<HTMLElement | null>(null);
 const mouseX = ref(0.5);
 const mouseY = ref(0.5);
 const isHovering = ref(false);
+const imageLoading = ref(!!props.src);
 const rafId = ref<number | null>(null);
 
 // 3D视差效果计算
@@ -129,6 +135,19 @@ const handleMouseLeave = () => {
   // 平滑回到中心位置
   updateMousePosition(0.5, 0.5);
 };
+
+const handleImageSettled = (event: Event): void => {
+  if ((event.target as HTMLImageElement | null)?.getAttribute('src') === props.src) {
+    imageLoading.value = false;
+  }
+};
+
+watch(
+  () => props.src,
+  (src) => {
+    imageLoading.value = !!src;
+  }
+);
 
 // 清理资源
 onBeforeUnmount(() => {

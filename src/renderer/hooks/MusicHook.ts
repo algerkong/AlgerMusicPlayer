@@ -1,9 +1,10 @@
 import { cloneDeep } from 'lodash';
-import { computed, type ComputedRef, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, type ComputedRef, onUnmounted, ref, watch } from 'vue';
 
+import { loadLrc } from '@/hooks/usePlayerHooks';
 import { audioService } from '@/services/audioService';
+import { translateLyrics } from '@/services/lyricTranslation';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
-import type { usePlayerStore } from '@/store';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
@@ -11,18 +12,30 @@ import { savePlaybackProgress } from '@/utils/playerUtils';
 import { isEditableTarget } from '@/utils/shortcutKeyboard';
 import { parseLyrics } from '@/utils/yrcParser';
 
+export type MusicHookPlayer = {
+  playMusic: SongResult;
+  play: boolean;
+  userPlayIntent: boolean;
+  setPlay: (song: SongResult) => Promise<boolean>;
+  setIsPlay: (value: boolean) => void;
+  setPlayMusic: (value: boolean | SongResult) => Promise<boolean>;
+  handlePause: () => void;
+  prevPlay: () => Promise<boolean>;
+  nextPlay: () => Promise<boolean>;
+};
+
 const windowData = window as any;
 
 // 全局 playerStore 引用，通过 initMusicHook 函数注入
-let playerStore: ReturnType<typeof usePlayerStore> | null = null;
+let playerStore: MusicHookPlayer | null = null;
 
 // 初始化函数，接受 store 实例
-export const initMusicHook = (store: ReturnType<typeof usePlayerStore>): void => {
+export const initMusicHook = (store: MusicHookPlayer): void => {
   if (playerStore === store) return;
   playerStore = store;
 
   // 创建 computed 属性
-  playMusic = computed(() => getPlayerStore().playMusic as SongResult);
+  playMusic = computed(() => getPlayerStore().playMusic);
   artistList = computed(
     () => (getPlayerStore().playMusic.ar || getPlayerStore().playMusic?.song?.artists) as Artist[]
   );
@@ -44,6 +57,7 @@ const getPlayerStore = () => {
 };
 export const lrcArray = ref<ILyricText[]>([]); // 歌词数组
 export const lrcTimeArray = ref<number[]>([]); // 歌词时间数组
+export const lyricLoading = ref(false);
 export const nowTime = ref(0); // 当前播放时间
 export const allTime = ref(0); // 总播放时间
 export const nowIndex = ref(0); // 当前播放歌词
@@ -158,59 +172,50 @@ const ensureLyricsLoaded = async (force = false) => {
   if (!force && songId && lrcArray.value.length > 0) return;
   const gen = ++lyricGeneration;
   const isCurrent = () => gen === lyricGeneration && playMusic.value?.id === songId;
+  lyricLoading.value = true;
   if (!songId) {
     lrcArray.value = [];
     lrcTimeArray.value = [];
     nowIndex.value = 0;
+    lyricLoading.value = false;
     return;
   }
-  await nextTick();
-  if (!isCurrent()) return;
-  const lyricData = playMusic.value.lyric;
-  let result: { lrcArray: ILyricText[]; lrcTimeArray: number[] } = {
-    lrcArray: [],
-    lrcTimeArray: []
-  };
-  if (lyricData && typeof lyricData === 'string') {
-    result = await parseLyricsString(lyricData);
-  } else if (lyricData && typeof lyricData === 'object' && lyricData.lrcArray?.length > 0) {
-    const rawLrc = lyricData.lrcArray || [];
-    result = { lrcArray: rawLrc, lrcTimeArray: lyricData.lrcTimeArray || [] };
-    try {
-      const { translateLyrics } = await import('@/services/lyricTranslation');
-      if (!isCurrent()) return;
-      result.lrcArray = await translateLyrics(rawLrc as any);
-    } catch (e) {
-      console.error('翻译歌词失败，使用原始歌词：', e);
-    }
-  } else {
-    const url = playMusic.value.playMusicUrl;
-    try {
-      if (isElectron && url?.startsWith('local:///')) {
-        let filePath = decodeURIComponent(url.replace('local:///', ''));
-        if (/^\/[a-zA-Z]:\//.test(filePath)) filePath = filePath.slice(1);
-        const embeddedLyrics = await window.api.getEmbeddedLyrics(filePath);
+
+  try {
+    const lyricData = playMusic.value.lyric;
+    let result: { lrcArray: ILyricText[]; lrcTimeArray: number[] } = {
+      lrcArray: [],
+      lrcTimeArray: []
+    };
+    if (lyricData && typeof lyricData === 'string') {
+      result = await parseLyricsString(lyricData);
+    } else if (lyricData && typeof lyricData === 'object' && lyricData.lrcArray?.length > 0) {
+      const rawLrc = lyricData.lrcArray;
+      result = { lrcArray: rawLrc, lrcTimeArray: lyricData.lrcTimeArray || [] };
+      // 已预加载的歌词先显示，异步翻译不能阻塞切歌。
+      lrcArray.value = result.lrcArray;
+      lrcTimeArray.value = result.lrcTimeArray;
+      try {
         if (!isCurrent()) return;
-        if (embeddedLyrics) {
-          result = await parseLyricsString(embeddedLyrics);
-        }
+        result.lrcArray = await translateLyrics(rawLrc);
+      } catch (error) {
+        console.error('翻译歌词失败，使用原始歌词：', error);
       }
-      if (!isCurrent()) return;
-      if (!result.lrcArray.length) {
-        const { loadLrc } = await import('@/hooks/usePlayerHooks');
+    } else {
+      try {
         if (!isCurrent()) return;
-        result = await loadLrc(songId);
+        result = await loadLrc(songId, playMusic.value.playMusicUrl);
+      } catch (error) {
+        console.error('加载歌词失败:', error);
       }
-    } catch (error) {
-      console.error('加载歌词失败:', error);
     }
-  }
-  if (!isCurrent()) return;
-  lrcArray.value = result.lrcArray;
-  lrcTimeArray.value = result.lrcTimeArray;
-  nowIndex.value = getLrcIndex(nowTime.value);
-  if (isElectron && isLyricWindowOpen.value) {
-    sendLyricToWin();
+    if (!isCurrent()) return;
+    lrcArray.value = result.lrcArray;
+    lrcTimeArray.value = result.lrcTimeArray;
+    nowIndex.value = getLrcIndex(nowTime.value);
+    if (isElectron && isLyricWindowOpen.value) sendLyricToWin();
+  } finally {
+    if (isCurrent()) lyricLoading.value = false;
   }
 };
 

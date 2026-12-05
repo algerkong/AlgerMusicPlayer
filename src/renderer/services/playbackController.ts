@@ -66,10 +66,10 @@ const loadMetadata = async (
 }> => {
   const [lyrics, { backgroundColor, primaryColor }] = await Promise.all([
     (async () => {
-      if (music.lyric?.lrcTimeArray?.length) {
+      if (music.lyric?.lrcArray?.length) {
         return music.lyric;
       }
-      return await loadLrc(music.id);
+      return await loadLrc(music.id, music.playMusicUrl);
     })(),
     (async () => {
       if (music.backgroundColor && music.primaryColor) {
@@ -100,7 +100,7 @@ const loadAndPlayAudio = async (
 };
 
 /**
- * 触发预加载下一首/下下首歌曲（立即触发）
+ * 同步当前歌曲的队列位置，并预加载后续歌曲
  */
 const triggerPreload = async (song: SongResult, gen: number): Promise<void> => {
   try {
@@ -112,6 +112,7 @@ const triggerPreload = async (song: SongResult, gen: number): Promise<void> => {
         (item: SongResult) => item.id === song.id && item.source === song.source
       );
       if (idx !== -1) {
+        if (playlistStore.playListIndex !== idx) playlistStore.playListIndex = idx;
         // 立即触发预加载，不等待
         playlistStore.preloadNextSongs(idx);
       }
@@ -171,6 +172,7 @@ export const playTrack = async (
   playerCore.playMusic = { ...music, playLoading: true };
   playerCore.playMusicUrl = '';
   updateDocumentTitle(music);
+  void triggerPreload(playerCore.playMusic, gen);
 
   const originalMusic = { ...music };
   let loadedMetadata: Awaited<ReturnType<typeof loadMetadata>> | null = null;
@@ -220,7 +222,6 @@ export const playTrack = async (
           detail: { sound: audioService.getCurrentSound(), shouldPlay }
         })
       );
-      void triggerPreload(playerCore.playMusic, gen);
       if (shouldPlay && options.recordHistory !== false) {
         try {
           const history = await getPlayHistoryStore();

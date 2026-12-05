@@ -75,7 +75,7 @@
           >
             <div class="lyrics-padding-top"></div>
             <!-- 无时间戳歌词提示 -->
-            <div v-if="!supportAutoScroll" class="lyric-line no-scroll-tip">
+            <div v-if="lrcArray.length && !supportAutoScroll" class="lyric-line no-scroll-tip">
               <span>{{ t('player.lrc.noAutoScroll') }}</span>
             </div>
             <div
@@ -106,6 +106,9 @@
               <div v-if="config.showTranslation && item.trText" class="translation">
                 {{ item.trText }}
               </div>
+            </div>
+            <div v-if="!lrcArray.length" class="lyric-line">
+              <span>{{ t(lyricLoading ? 'common.loading' : 'player.lrc.noLrc') }}</span>
             </div>
             <div class="lyrics-padding-bottom"></div>
           </div>
@@ -182,7 +185,7 @@
                 </div>
               </div>
               <div v-else class="no-lyrics">
-                {{ t('player.lrc.noLrc') }}
+                {{ t(lyricLoading ? 'common.loading' : 'player.lrc.noLrc') }}
               </div>
             </div>
           </div>
@@ -277,7 +280,7 @@
           >
             <div class="lyrics-padding-top"></div>
             <!-- 无时间戳歌词提示 -->
-            <div v-if="!supportAutoScroll" class="lyric-line no-scroll-tip">
+            <div v-if="lrcArray.length && !supportAutoScroll" class="lyric-line no-scroll-tip">
               <span>{{ t('player.lrc.noAutoScroll') }}</span>
             </div>
             <div
@@ -308,6 +311,9 @@
               <div v-if="config.showTranslation && item.trText" class="translation">
                 {{ item.trText }}
               </div>
+            </div>
+            <div v-if="!lrcArray.length" class="lyric-line">
+              <span>{{ t(lyricLoading ? 'common.loading' : 'player.lrc.noLrc') }}</span>
             </div>
             <div class="lyrics-padding-bottom"></div>
           </div>
@@ -400,6 +406,7 @@ import {
   artistList,
   correctionTime,
   lrcArray,
+  lyricLoading,
   nowIndex,
   nowTime,
   playMusic,

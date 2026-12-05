@@ -190,108 +190,133 @@ const parseLyrics = (lyricsString: string): { lyrics: ILyricText[]; times: numbe
   }
 };
 
-/**
- * 加载歌词（独立函数）
- */
-export const loadLrc = async (id: string | number): Promise<ILyric> => {
-  try {
-    const numericId = typeof id === 'string' ? parseInt(id, 10) : id;
-    let lyricData: any;
+const LYRIC_FIELDS = ['lrc', 'yrc', 'tlyric'] as const;
+const lyricRequests = new Map<string, Promise<ILyric>>();
+const MAX_LYRIC_CACHE_ENTRIES = 30;
 
-    if (isElectron) {
-      try {
-        lyricData = await window.electron.ipcRenderer.invoke('get-cached-lyric', numericId);
-      } catch (error) {
-        console.warn('读取磁盘歌词缓存失败:', error);
+/** 加载歌词，预加载与当前播放共用正在加载和已解析的结果。 */
+export const loadLrc = (id: string | number, playMusicUrl?: string): Promise<ILyric> => {
+  const numericId = Number(id);
+  const localUrl = isElectron && playMusicUrl?.startsWith('local:///') ? playMusicUrl : undefined;
+  if (!localUrl && (!Number.isSafeInteger(numericId) || numericId <= 0)) {
+    return Promise.resolve({ lrcTimeArray: [], lrcArray: [], hasWordByWord: false });
+  }
+  const key = localUrl ? `local:${id}:${localUrl}` : `netease:${numericId}`;
+  const cached = lyricRequests.get(key);
+  if (cached) return cached;
+
+  const request = fetchLrc(numericId, localUrl).catch((error) => {
+    if (lyricRequests.get(key) === request) lyricRequests.delete(key);
+    console.error('Error loading lyrics:', error);
+    return { lrcTimeArray: [], lrcArray: [], hasWordByWord: false };
+  });
+  lyricRequests.set(key, request);
+  if (lyricRequests.size > MAX_LYRIC_CACHE_ENTRIES) {
+    lyricRequests.delete(lyricRequests.keys().next().value!);
+  }
+  return request;
+};
+
+async function fetchLrc(numericId: number, localUrl?: string): Promise<ILyric> {
+  let lyricData: unknown;
+  if (localUrl) {
+    let filePath = decodeURIComponent(localUrl.replace('local:///', ''));
+    if (/^\/[a-zA-Z]:\//.test(filePath)) filePath = filePath.slice(1);
+    let embeddedLyrics: string | null = null;
+    try {
+      embeddedLyrics = await window.api.getEmbeddedLyrics(filePath);
+    } catch (error) {
+      console.warn('读取内嵌歌词失败:', error);
+    }
+    if (!embeddedLyrics) {
+      return Number.isSafeInteger(numericId) && numericId > 0
+        ? loadLrc(numericId)
+        : { lrcTimeArray: [], lrcArray: [], hasWordByWord: false };
+    }
+    lyricData = { lrc: { lyric: embeddedLyrics } };
+  }
+
+  if (isElectron && !lyricData) {
+    try {
+      lyricData = await window.electron.ipcRenderer.invoke('get-cached-lyric', numericId);
+    } catch (error) {
+      console.warn('读取磁盘歌词缓存失败:', error);
+    }
+  }
+
+  if (!lyricData) {
+    const { data } = await getMusicLrc(numericId);
+    lyricData = data;
+
+    if (isElectron && lyricData) {
+      void window.electron.ipcRenderer
+        .invoke('cache-lyric', numericId, lyricData)
+        .catch((error) => console.warn('写入磁盘歌词缓存失败:', error));
+    }
+  }
+
+  const data = { lrc: '', yrc: '', tlyric: '' };
+  if (lyricData && typeof lyricData === 'object') {
+    for (const key of LYRIC_FIELDS) {
+      const section: unknown = Reflect.get(lyricData, key);
+      if (
+        section &&
+        typeof section === 'object' &&
+        'lyric' in section &&
+        typeof section.lyric === 'string'
+      ) {
+        data[key] = section.lyric;
       }
     }
+  }
+  const { lyrics, times } = parseLyrics(data.yrc || data.lrc);
 
-    if (!lyricData) {
-      const { data } = await getMusicLrc(numericId);
-      lyricData = data;
-
-      if (isElectron && lyricData) {
-        void window.electron.ipcRenderer
-          .invoke('cache-lyric', numericId, lyricData)
-          .catch((error) => console.warn('写入磁盘歌词缓存失败:', error));
-      }
+  let hasWordByWord = false;
+  for (const lyric of lyrics) {
+    if (lyric.hasWordByWord) {
+      hasWordByWord = true;
+      break;
     }
+  }
 
-    const data = lyricData ?? {};
-    const { lyrics, times } = parseLyrics(data?.yrc?.lyric || data?.lrc?.lyric);
-
-    // 检查是否有逐字歌词
-    let hasWordByWord = false;
-    for (const lyric of lyrics) {
-      if (lyric.hasWordByWord) {
-        hasWordByWord = true;
-        break;
-      }
-    }
-
-    if (data.tlyric && data.tlyric.lyric) {
-      const { lyrics: tLyrics } = parseLyrics(data.tlyric.lyric);
-
-      // 按索引顺序一一对应翻译歌词
-      if (tLyrics.length === lyrics.length) {
-        // 数量相同，直接按索引对应
-        lyrics.forEach((item, index) => {
-          item.trText = item.text && tLyrics[index] ? tLyrics[index].text : '';
-        });
-      } else {
-        // 数量不同，构建时间戳映射并尝试匹配
-        const tLyricMap = new Map<number, string>();
-        tLyrics.forEach((lyric) => {
-          if (lyric.text && lyric.startTime !== undefined) {
-            const timeInSeconds = lyric.startTime / 1000;
-            tLyricMap.set(timeInSeconds, lyric.text);
-          }
-        });
-
-        // 为每句歌词查找最接近的翻译
-        lyrics.forEach((item, index) => {
-          if (!item.text) {
-            item.trText = '';
-            return;
-          }
-
-          const currentTime = times[index];
-          let closestTime = -1;
-          let minDiff = 2.0; // 最大允许差异2秒
-
-          // 查找最接近的时间戳
-          for (const [tTime] of tLyricMap.entries()) {
-            const diff = Math.abs(tTime - currentTime);
-            if (diff < minDiff) {
-              minDiff = diff;
-              closestTime = tTime;
-            }
-          }
-
-          item.trText = closestTime !== -1 ? tLyricMap.get(closestTime) || '' : '';
-        });
-      }
+  if (data.tlyric) {
+    const { lyrics: tLyrics } = parseLyrics(data.tlyric);
+    if (tLyrics.length === lyrics.length) {
+      lyrics.forEach((item, index) => {
+        item.trText = item.text && tLyrics[index] ? tLyrics[index].text : '';
+      });
     } else {
-      // 没有翻译歌词，清空 trText
-      lyrics.forEach((item) => {
-        item.trText = '';
+      const tLyricMap = new Map<number, string>();
+      tLyrics.forEach((lyric) => {
+        if (lyric.text && lyric.startTime !== undefined) {
+          tLyricMap.set(lyric.startTime / 1000, lyric.text);
+        }
+      });
+      lyrics.forEach((item, index) => {
+        if (!item.text) {
+          item.trText = '';
+          return;
+        }
+        const currentTime = times[index];
+        let closestTime = -1;
+        let minDiff = 2.0;
+        for (const [tTime] of tLyricMap.entries()) {
+          const diff = Math.abs(tTime - currentTime);
+          if (diff < minDiff) {
+            minDiff = diff;
+            closestTime = tTime;
+          }
+        }
+        item.trText = closestTime !== -1 ? tLyricMap.get(closestTime) || '' : '';
       });
     }
-
-    return {
-      lrcTimeArray: times,
-      lrcArray: lyrics,
-      hasWordByWord
-    };
-  } catch (err) {
-    console.error('Error loading lyrics:', err);
-    return {
-      lrcTimeArray: [],
-      lrcArray: [],
-      hasWordByWord: false
-    };
+  } else {
+    lyrics.forEach((item) => {
+      item.trText = '';
+    });
   }
-};
+  return { lrcTimeArray: times, lrcArray: lyrics, hasWordByWord };
+}
 
 /**
  * useLyrics hook（兼容旧代码）

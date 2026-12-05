@@ -285,4 +285,15 @@ describe('playback recovery ownership (#769)', () => {
     expect(mocks.core.isPlay).toBe(false);
     expect(mocks.core.userPlayIntent).toBe(false);
   });
+
+  it('keeps preloaded untimed lyrics when loading a track', async () => {
+    const song = makeSong(2);
+    song.lyric = {
+      lrcArray: [{ text: 'Untimed lyrics', trText: '', startTime: -1 }],
+      lrcTimeArray: []
+    };
+
+    expect(await controller.playTrack(song)).toBe(true);
+    expect(mocks.core.playMusic.lyric?.lrcArray[0].text).toBe('Untimed lyrics');
+  });
 });

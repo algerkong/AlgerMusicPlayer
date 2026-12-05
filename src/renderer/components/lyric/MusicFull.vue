@@ -120,7 +120,6 @@
             <cover3-d
               ref="PicImgRef"
               :src="getImgUrl(playMusic?.picUrl, '500y500')"
-              :loading="playMusic?.playLoading"
               :max-tilt="12"
               :scale="1.03"
               :shine-intensity="0.25"
@@ -194,7 +193,10 @@
                 </div>
               </div>
               <!-- 无时间戳歌词提示 -->
-              <div v-if="!supportAutoScroll" class="music-lrc-text no-scroll-tip">
+              <div
+                v-if="lrcArray.length && !supportAutoScroll"
+                class="music-lrc-text no-scroll-tip"
+              >
                 <span>{{ t('player.lrc.noAutoScroll') }}</span>
               </div>
               <div
@@ -229,7 +231,10 @@
               </div>
 
               <!-- 无歌词 -->
-              <div v-if="!lrcArray.length" class="music-lrc-text">
+              <div v-if="lyricLoading && !lrcArray.length" class="music-lrc-text">
+                <span>{{ t('common.loading') }}</span>
+              </div>
+              <div v-else-if="!lrcArray.length" class="music-lrc-text">
                 <span>{{ t('player.lrc.noLrc') }}</span>
               </div>
             </div>
@@ -268,6 +273,7 @@ import {
   artistList,
   correctionTime,
   lrcArray,
+  lyricLoading,
   nowIndex,
   nowTime,
   playMusic,

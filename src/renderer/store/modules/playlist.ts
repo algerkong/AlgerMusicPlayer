@@ -3,13 +3,14 @@ import { defineStore, storeToRefs } from 'pinia';
 import { computed, ref, shallowRef, triggerRef } from 'vue';
 
 import i18n from '@/../i18n/renderer';
-import { useSongDetail } from '@/hooks/usePlayerHooks';
+import { loadLrc, useSongDetail } from '@/hooks/usePlayerHooks';
 import { audioService } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
 import { preloadService } from '@/services/preloadService';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { debouncedLocalStorage } from '@/utils/debouncedStorage';
+import { getImageLinearBackground } from '@/utils/linearColor';
 import { minifySongList } from '@/utils/persistedSong';
 import { performShuffle, preloadCoverImage } from '@/utils/playerUtils';
 
@@ -24,6 +25,9 @@ const getMessage = () => {
   if (!_message) _message = createDiscreteApi(['message']).message;
   return _message;
 };
+
+const PRELOAD_SONG_COUNT = 3;
+const PRELOAD_DEBOUNCE_MS = 150;
 
 /**
  * 播放列表管理 Store
@@ -60,84 +64,86 @@ export const usePlaylistStore = defineStore(
     /**
      * 获取歌曲详情并预加载
      */
-    const fetchSongs = async (startIndex: number, endIndex: number) => {
-      try {
-        const targetList = playList.value;
-        const firstIndex = Math.max(0, startIndex);
-        const songs = targetList.slice(firstIndex, Math.min(endIndex, targetList.length));
-        const { getSongDetail } = useSongDetail();
+    const fetchSongs = async (startIndex: number, endIndex: number): Promise<void> => {
+      const targetList = playList.value;
+      const firstIndex = Math.max(0, startIndex);
+      const songs = targetList.slice(firstIndex, Math.min(endIndex, targetList.length));
+      const { getSongDetail } = useSongDetail();
 
-        const detailedSongs = await Promise.all(
-          songs.map(async (song: SongResult) => {
+      await Promise.all(
+        songs.map(async (song, offset) => {
+          const index = firstIndex + offset;
+          const candidate = { ...song };
+          targetList[index] = candidate;
+          const isCurrent = () => playList.value === targetList && targetList[index] === candidate;
+
+          const preloadLyrics = async (): Promise<void> => {
+            if (song.lyric?.lrcArray?.length) return;
             try {
-              if (!song.playMusicUrl || (song.source === 'netease' && !song.backgroundColor)) {
-                return await getSongDetail({ ...song });
+              const lyric = await loadLrc(song.id, song.playMusicUrl);
+              if (!isCurrent()) return;
+              candidate.lyric = lyric;
+              triggerRef(playList);
+            } catch (error) {
+              console.error('预加载歌词失败:', error);
+            }
+          };
+          const preloadColors = async (): Promise<void> => {
+            if (!song.picUrl || (song.backgroundColor && song.primaryColor)) return;
+            try {
+              const colors = await getImageLinearBackground(getImgUrl(song.picUrl, '30y30'));
+              if (!isCurrent()) return;
+              candidate.backgroundColor = colors.backgroundColor;
+              candidate.primaryColor = colors.primaryColor;
+              triggerRef(playList);
+            } catch (error) {
+              console.warn('预加载封面颜色失败:', error);
+            }
+          };
+          const preloadCover = async (): Promise<void> => {
+            if (!song.picUrl) return;
+            try {
+              await preloadCoverImage(song.picUrl, getImgUrl);
+            } catch (error) {
+              console.warn('预加载封面失败:', error);
+            }
+          };
+          const preloadAudio = async (): Promise<void> => {
+            try {
+              const expired =
+                song.expiredAt &&
+                song.expiredAt < Date.now() &&
+                !song.playMusicUrl?.startsWith('local://');
+              if (!song.playMusicUrl || expired) {
+                const detailed = await getSongDetail({ ...song });
+                if (!isCurrent()) return;
+                // URL 解析可能更晚返回，不能覆盖期间已经预加载好的元数据。
+                Object.assign(candidate, detailed, {
+                  lyric: candidate.lyric ?? detailed.lyric,
+                  backgroundColor: candidate.backgroundColor || detailed.backgroundColor,
+                  primaryColor: candidate.primaryColor || detailed.primaryColor
+                });
+                triggerRef(playList);
               }
-              return song;
+              if (isCurrent() && candidate.playMusicUrl) {
+                void preloadService
+                  .load(candidate)
+                  .catch((error) => console.warn('预加载音频失败:', error));
+              }
             } catch (error) {
               console.error('获取歌曲详情失败:', error);
-              return song;
             }
-          })
-        );
-        if (playList.value !== targetList) return;
+          };
 
-        const nextSong = detailedSongs[0];
-        if (nextSong && !(nextSong.lyric && nextSong.lyric.lrcTimeArray.length > 0)) {
-          try {
-            const { useLyrics } = await import('@/hooks/usePlayerHooks');
-            const { loadLrc } = useLyrics();
-            nextSong.lyric = await loadLrc(nextSong.id);
-          } catch (error) {
-            console.error('加载歌词失败:', error);
-          }
-        }
-
-        // 预热下一首的背景色：切歌时 playTrack 的元数据加载可直接缓存命中，
-        // 全屏页封面/背景色与音频同步就绪，不再"先响歌、后换背景"
-        if (nextSong?.picUrl && !(nextSong.backgroundColor && nextSong.primaryColor)) {
-          try {
-            const { getImageLinearBackground } = await import('@/utils/linearColor');
-            const { backgroundColor, primaryColor } = await getImageLinearBackground(
-              getImgUrl(nextSong.picUrl, '30y30')
-            );
-            nextSong.backgroundColor = backgroundColor;
-            nextSong.primaryColor = primaryColor;
-          } catch (error) {
-            console.warn('预热背景色失败:', error);
-          }
-        }
-
-        // 等待详情/歌词期间可能已换了队列，旧结果不能按下标覆盖新队列。
-        if (playList.value !== targetList) return;
-        detailedSongs.forEach((song, index) => {
-          if (song && targetList[firstIndex + index] === songs[index]) {
-            targetList[firstIndex + index] = song;
-          }
-        });
-        // 触发 shallowRef 响应式更新（直接修改元素不会自动触发）
-        triggerRef(playList);
-
-        // 预加载下一首歌曲的音频和封面
-        if (nextSong) {
-          if (nextSong.playMusicUrl) {
-            // 预加载失败（URL 验证不过）不应影响主流程，捕获避免未处理的 Promise rejection
-            preloadService.load(nextSong).catch((err) => {
-              console.warn('预加载下一首失败:', err);
-            });
-          }
-          if (nextSong.picUrl) {
-            preloadCoverImage(nextSong.picUrl, getImgUrl);
-          }
-        }
-      } catch (error) {
-        console.error('获取歌曲列表失败:', error);
-      }
+          // 封面、歌词立即开始，不等待任何一首歌的音源解析。
+          await Promise.all([preloadLyrics(), preloadColors(), preloadCover(), preloadAudio()]);
+        })
+      );
     };
 
     /**
      * 智能预加载下一首歌曲
-     * 短去抖：快速连续切歌时只保留最后一次，避免对音源 API 的请求风暴
+     * 短去抖合并快速连切请求，预热后续多首歌曲。
      */
     let preloadDebounceTimer: ReturnType<typeof setTimeout> | null = null;
     const preloadNextSongs = (currentIndex: number) => {
@@ -147,42 +153,22 @@ export const usePlaylistStore = defineStore(
         preloadDebounceTimer = null;
         if (list !== playList.value || currentIndex !== playListIndex.value) return;
         doPreloadNextSongs(currentIndex);
-      }, 800);
+      }, PRELOAD_DEBOUNCE_MS);
     };
 
-    const doPreloadNextSongs = (currentIndex: number) => {
-      if (playList.value.length <= 1) return;
+    const doPreloadNextSongs = (currentIndex: number): void => {
+      const length = playList.value.length;
+      if (length <= 1) return;
+      const sequential = playMode.value === 0;
+      if (sequential && currentIndex >= length - 1) return;
 
-      let nextIndex: number;
-
-      if (playMode.value === 0) {
-        // 顺序播放模式
-        if (currentIndex >= playList.value.length - 1) {
-          return;
-        }
-        nextIndex = currentIndex + 1;
-      } else {
-        // 循环播放和随机播放模式
-        nextIndex = (currentIndex + 1) % playList.value.length;
-      }
-
-      // 预加载下一首和下下首（最多2首）
-      const endIndex = Math.min(nextIndex + 2, playList.value.length);
-
-      if (nextIndex < playList.value.length) {
-        // 立即执行预加载
-        fetchSongs(nextIndex, endIndex);
-
-        // 循环模式且接近列表末尾，预加载列表开头
-        if (
-          (playMode.value === 1 || playMode.value === 2) &&
-          nextIndex + 1 >= playList.value.length &&
-          playList.value.length > 2
-        ) {
-          // 立即预加载，不等待
-          fetchSongs(0, 1);
-        }
-      }
+      const nextIndex = (currentIndex + 1) % length;
+      const count = Math.min(PRELOAD_SONG_COUNT, length - 1);
+      const endIndex = Math.min(nextIndex + count, length);
+      void fetchSongs(nextIndex, endIndex);
+      // 循环和随机队列跨尾部时补齐窗口，不重复预加载当前歌曲。
+      const remaining = count - (endIndex - nextIndex);
+      if (!sequential && remaining > 0) void fetchSongs(0, remaining);
     };
 
     /**

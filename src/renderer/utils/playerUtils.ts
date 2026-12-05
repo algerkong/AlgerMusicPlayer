@@ -119,32 +119,41 @@ export const performShuffle = (list: SongResult[], currentSong?: SongResult): So
   return result;
 };
 
-/**
- * 预加载封面图片
- */
+const preloadedCovers = new Map<string, { image: HTMLImageElement; promise: Promise<void> }>();
+const MAX_PRELOADED_COVERS = 8;
+
+/** 预热与全屏播放器一致的封面，并保留解码后的图片。 */
 export const preloadCoverImage = (
   picUrl: string,
   getImgUrl: (url: string, size: string) => string
-) => {
-  if (!picUrl) return;
+): Promise<void> => {
+  if (!picUrl) return Promise.resolve();
+  const imageUrl = getImgUrl(picUrl, '500y500');
+  const cached = preloadedCovers.get(imageUrl);
+  if (cached) return cached.promise;
 
-  try {
-    const imageUrl = getImgUrl(picUrl, '500y500');
-    console.log('预加载封面图片:', imageUrl);
-
-    // 创建一个 Image 对象来预加载图片
-    const img = new Image();
-    img.src = imageUrl;
-
-    // 可选：添加加载完成和错误的回调
-    img.onload = () => {
-      console.log('封面图片预加载成功:', imageUrl);
-    };
-
-    img.onerror = () => {
-      console.error('封面图片预加载失败:', imageUrl);
-    };
-  } catch (error) {
-    console.error('预加载封面图片出错:', error);
+  const image = new Image();
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const cleanup = (): void => {
+    image.onload = null;
+    image.onerror = null;
+  };
+  const fail = (error: unknown): void => {
+    cleanup();
+    if (preloadedCovers.get(imageUrl)?.promise === promise) preloadedCovers.delete(imageUrl);
+    reject(error);
+  };
+  image.onload = () => {
+    void image.decode().then(() => {
+      cleanup();
+      resolve();
+    }, fail);
+  };
+  image.onerror = () => fail(new Error(`封面加载失败: ${imageUrl}`));
+  preloadedCovers.set(imageUrl, { image, promise });
+  if (preloadedCovers.size > MAX_PRELOADED_COVERS) {
+    preloadedCovers.delete(preloadedCovers.keys().next().value!);
   }
+  image.src = imageUrl;
+  return promise;
 };
