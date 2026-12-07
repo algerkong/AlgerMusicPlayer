@@ -276,12 +276,8 @@ export const resumeCurrentSong = async (): Promise<boolean> => {
   if (initialGeneration !== getCurrentGeneration() || !core.playMusic?.id) return false;
   const song = { ...core.playMusic };
   const sound = audioService.getCurrentSound();
-  if (
-    !sound ||
-    sound.error ||
-    sound.readyState < 2 ||
-    audioService.getCurrentTrack()?.id !== song.id
-  ) {
+  // readyState 降低只表示缓冲不足，不能因此重建音源并丢失刚设置的跳转位置。
+  if (!sound || sound.error || audioService.getCurrentTrack()?.id !== song.id) {
     return playTrack(song, true, {
       startTime: readPlaybackProgress(song.id),
       recordHistory: false

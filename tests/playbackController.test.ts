@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
     setVolume: vi.fn(),
     setPlaybackRate: vi.fn(),
     getCurrentSound: vi.fn(),
-    getCurrentTrack: vi.fn(() => null),
+    getCurrentTrack: vi.fn<() => SongResult | null>(() => null),
     forceResetOperationLock: vi.fn()
   },
   parse: vi.fn(),
@@ -267,6 +267,24 @@ describe('playback recovery ownership (#769)', () => {
     expect(mocks.core.userPlayIntent).toBe(false);
     expect(mocks.core.playMusicUrl).toBe('');
   });
+
+  it.each([0, 1])(
+    'resumes a valid buffering source at the selected position (readyState %s)',
+    async (readyState) => {
+      const song = makeSong(1);
+      const sound = { ...mocks.sound, currentTime: 73, readyState, ended: false, error: null };
+      mocks.core.playMusic = song;
+      mocks.core.userPlayIntent = false;
+      mocks.audio.getCurrentSound.mockReturnValue(sound);
+      mocks.audio.getCurrentTrack.mockReturnValue(song);
+
+      expect(await controller.resumeCurrentSong()).toBe(true);
+      expect(mocks.audio.play.mock.calls.at(-1)![3]).toBe(73);
+      expect(mocks.audio.stop).not.toHaveBeenCalled();
+      expect(mocks.getSongDetail).not.toHaveBeenCalled();
+      expect(mocks.core.userPlayIntent).toBe(true);
+    }
+  );
 
   it('does not restore the previous progress for a new explicit playback', async () => {
     vi.stubGlobal('localStorage', {

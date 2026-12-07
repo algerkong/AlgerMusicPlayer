@@ -17,11 +17,15 @@ class TestAudio extends EventTarget {
   src = '';
   currentTime = 0;
   duration = 180;
+  readyState = 0;
   paused = true;
   ended = false;
   volume = 1;
   error: { code: number; message: string } | null = null;
-  load = vi.fn();
+  load = vi.fn(() => {
+    this.currentTime = 0;
+    this.readyState = 0;
+  });
   play = vi.fn(async () => {
     this.paused = false;
   });
@@ -45,6 +49,7 @@ class TestAudio extends EventTarget {
 
   ready(): void {
     this.error = null;
+    this.readyState = 4;
     this.dispatchEvent(new Event('canplay'));
   }
 }
@@ -316,6 +321,50 @@ describe('audio loading ownership (#769)', () => {
 
     expect(failure).toBeInstanceOf(Error);
     expect(service.isLoading()).toBe(false);
+  });
+
+  it.each([[73], [15, 80, 32]])(
+    'keeps the latest seek while the source is still loading (%j)',
+    async (...targets) => {
+      const song = makeSong(1, 'https://example.com/slow.mp3');
+      const playback = service.play(song.playMusicUrl!, song, true, 0);
+      expect(audio.readyState).toBe(0);
+      for (const time of targets) service.seek(time);
+      audio.ready();
+      await playback;
+
+      expect(audio.currentTime).toBe(targets.at(-1));
+      expect(audio.load).toHaveBeenCalledTimes(1);
+      expect(audio.paused).toBe(false);
+    }
+  );
+
+  it('retains the requested position across a retry of the same loading song', async () => {
+    const song = makeSong(1, 'https://example.com/slow.mp3');
+    const playback = service.play(song.playMusicUrl!, song, true, 0);
+    service.seek(73);
+    audio.fail();
+    await vi.advanceTimersByTimeAsync(1000);
+    audio.ready();
+    await playback;
+
+    expect(audio.currentTime).toBe(73);
+    expect(audio.paused).toBe(false);
+  });
+
+  it('does not carry a cancelled loading seek into the next song', async () => {
+    const first = makeSong(1, 'https://example.com/slow.mp3');
+    const cancelled = service.play(first.playMusicUrl!, first, true, 0).catch((error) => error);
+    service.seek(73);
+    service.stop();
+    const next = makeSong(2, 'https://example.com/next.mp3');
+    const playback = service.play(next.playMusicUrl!, next, true, 0);
+    audio.ready();
+    await playback;
+
+    expect((await cancelled).name).toBe('AbortError');
+    expect(audio.currentTime).toBe(0);
+    expect(service.getCurrentTrack()?.id).toBe(next.id);
   });
 
   it('supports an explicit seek to zero when replaying the same URL', async () => {

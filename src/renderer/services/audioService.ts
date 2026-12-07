@@ -21,6 +21,7 @@ class AudioService {
 
   // 取消整轮加载（包括重试等待），并结算旧 Promise，防止旧歌曲抢回共享 audio。
   private pendingLoadCleanup: (() => void) | null = null;
+  private pendingLoadSeekTime: number | undefined;
 
   private readonly frequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -439,6 +440,7 @@ class AudioService {
       currentSrc && currentSrc === url && !this.pendingLoadCleanup && !this.audio.error;
 
     this.pendingLoadCleanup?.();
+    this.pendingLoadSeekTime = seekTime;
     this.forceResetOperationLock();
     this.setOperationLock();
 
@@ -462,6 +464,7 @@ class AudioService {
         removeListeners();
         if (this.pendingLoadCleanup === cancelLoad) {
           this.pendingLoadCleanup = null;
+          this.pendingLoadSeekTime = undefined;
         }
       };
 
@@ -484,8 +487,8 @@ class AudioService {
           this._isLoading = false;
           this.applyVolume(this.volume);
           this.audio.playbackRate = this.playbackRate;
-          if (seekTime !== undefined) {
-            this.seek(seekTime);
+          if (this.pendingLoadSeekTime !== undefined) {
+            this.seek(this.pendingLoadSeekTime);
           }
 
           if (isPlay && this.context?.state === 'suspended') {
@@ -612,6 +615,8 @@ class AudioService {
         0,
         Number.isFinite(duration) && duration > 0 ? Math.min(time, duration) : time
       );
+      // 加载回调必须使用用户最后选择的位置，而不是开始加载时的旧进度。
+      if (this.pendingLoadCleanup) this.pendingLoadSeekTime = target;
       this.audio.currentTime = target;
       this.emit('seek_start', target);
       this.updateMediaSessionPositionState();
