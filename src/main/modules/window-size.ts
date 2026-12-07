@@ -2,6 +2,12 @@ import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import type Store from 'electron-store';
 
 import { getSharedStore } from './config';
+import {
+  canResizeMiniWindow,
+  canResizeNormalWindow,
+  canSaveWindowState,
+  isMiniWindow
+} from './window-mode';
 
 const store = getSharedStore();
 
@@ -61,7 +67,7 @@ class WindowSizeManager {
     }
     this.saveStateDebounceTimer = setTimeout(() => {
       this.saveStateDebounceTimer = null;
-      if (!win.isDestroyed() && !win.isMinimized()) {
+      if (canSaveWindowState(win)) {
         this.saveWindowState(win);
       }
     }, 500);
@@ -102,6 +108,7 @@ class WindowSizeManager {
       this.initialize();
     }
 
+    if (this.mainWindow === win) return;
     this.mainWindow = win;
 
     // 读取保存的状态
@@ -145,14 +152,15 @@ class WindowSizeManager {
   private setupEventListeners(win: BrowserWindow): void {
     // 监听窗口大小调整事件（防抖，拖动结束后统一落盘）
     win.on('resize', () => {
-      if (!win.isDestroyed() && !win.isMinimized()) {
+      if (canSaveWindowState(win)) {
         this.scheduleSaveWindowState(win);
       }
     });
 
     // 监听窗口移动事件（防抖，拖动结束后统一落盘）
     win.on('move', () => {
-      if (!win.isDestroyed() && !win.isMinimized()) {
+      if (!win.isDestroyed()) this.applyContentZoom(win);
+      if (canSaveWindowState(win)) {
         this.scheduleSaveWindowState(win);
       }
     });
@@ -179,121 +187,15 @@ class WindowSizeManager {
       }
     });
 
-    // 在页面加载完成后确保窗口大小正确
-    win.webContents.on('did-finish-load', () => {
-      this.enforceCorrectSize(win);
+    win.on('enter-full-screen', () => {
+      this.flushScheduledSave();
+      this.applyContentZoom(win);
     });
-
-    // 在窗口准备好显示时确保尺寸正确
-    win.on('ready-to-show', () => {
-      this.enforceCorrectSize(win);
+    win.on('leave-full-screen', () => {
+      this.flushScheduledSave();
+      this.applyContentZoom(win);
     });
   }
-
-  /**
-   * 强制应用正确的窗口大小
-   */
-  private enforceCorrectSize(win: BrowserWindow): void {
-    if (!this.savedState || win.isMaximized() || win.isMinimized() || win.isDestroyed()) {
-      return;
-    }
-
-    const [currentWidth, currentHeight] = win.getSize();
-
-    if (
-      Math.abs(currentWidth - this.savedState.width) > 2 ||
-      Math.abs(currentHeight - this.savedState.height) > 2
-    ) {
-      console.log(
-        `强制调整窗口大小: 当前=${currentWidth}x${currentHeight}, 目标=${this.savedState.width}x${this.savedState.height}`
-      );
-
-      // 临时禁用minimum size限制
-      const [minWidth, minHeight] = win.getMinimumSize();
-      win.setMinimumSize(1, 1);
-
-      // 强制设置正确大小
-      win.setSize(this.savedState.width, this.savedState.height, false);
-
-      // 恢复原始minimum size
-      win.setMinimumSize(minWidth, minHeight);
-
-      // 验证尺寸设置是否成功
-      const [newWidth, newHeight] = win.getSize();
-      console.log(`调整后窗口大小: ${newWidth}x${newHeight}`);
-
-      // 如果调整后的大小仍然与目标不一致，尝试再次调整
-      if (
-        Math.abs(newWidth - this.savedState.width) > 1 ||
-        Math.abs(newHeight - this.savedState.height) > 1
-      ) {
-        console.log(`窗口大小调整后仍不一致，将再次尝试调整`);
-        setTimeout(() => {
-          if (!win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
-            win.setSize(this.savedState!.width, this.savedState!.height, false);
-          }
-        }, 50);
-      }
-
-      // // 开始尺寸强制执行
-      // this.startSizeEnforcement(win);
-    }
-  }
-
-  /**
-   * 开启尺寸强制执行定时器
-   */
-  // private startSizeEnforcement(win: BrowserWindow): void {
-  //   // 清除之前的定时器
-  //   if (this.enforceTimer) {
-  //     clearInterval(this.enforceTimer);
-  //     this.enforceTimer = null;
-  //   }
-
-  //   this.enforceCount = 0;
-
-  //   // 创建新的定时器，每50ms检查一次窗口大小
-  //   this.enforceTimer = setInterval(() => {
-  //     if (this.enforceCount >= this.MAX_ENFORCE_COUNT ||
-  //         !this.savedState ||
-  //         win.isDestroyed() ||
-  //         win.isMaximized() ||
-  //         win.isMinimized()) {
-  //       // 达到最大检查次数或不需要检查，清除定时器
-  //       if (this.enforceTimer) {
-  //         clearInterval(this.enforceTimer);
-  //         this.enforceTimer = null;
-  //       }
-  //       return;
-  //     }
-
-  //     const [currentWidth, currentHeight] = win.getSize();
-
-  //     if (Math.abs(currentWidth - this.savedState.width) > 2 ||
-  //         Math.abs(currentHeight - this.savedState.height) > 2) {
-  //       console.log(`[定时检查] 强制调整窗口大小: 当前=${currentWidth}x${currentHeight}, 目标=${this.savedState.width}x${this.savedState.height}`);
-
-  //       // 临时禁用minimum size限制
-  //       const [minWidth, minHeight] = win.getMinimumSize();
-  //       win.setMinimumSize(1, 1);
-
-  //       // 强制设置正确大小
-  //       win.setSize(this.savedState.width, this.savedState.height, false);
-
-  //       // 恢复原始minimum size
-  //       win.setMinimumSize(minWidth, minHeight);
-
-  //       // 验证尺寸设置是否成功
-  //       const [newWidth, newHeight] = win.getSize();
-  //       if (Math.abs(newWidth - this.savedState.width) <= 1 &&
-  //           Math.abs(newHeight - this.savedState.height) <= 1) {
-  //         console.log(`窗口大小已成功调整为目标尺寸: ${newWidth}x${newHeight}`);
-  //       }
-  //     }
-
-  //     this.enforceCount++;
-  //   }, 50);
-  // }
 
   /**
    * 获取窗口创建选项
@@ -314,7 +216,8 @@ class WindowSizeManager {
       minWidth: MIN_WIDTH,
       minHeight: MIN_HEIGHT,
       show: false,
-      frame: false,
+      frame: process.platform === 'darwin',
+      ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true
@@ -341,6 +244,7 @@ class WindowSizeManager {
    * 在窗口创建后调用
    */
   applyInitialState(win: BrowserWindow): void {
+    if (!canResizeNormalWindow(win)) return;
     const savedState = this.getWindowState();
 
     if (!savedState) {
@@ -369,89 +273,39 @@ class WindowSizeManager {
    * 保存窗口状态
    */
   saveWindowState(win: BrowserWindow): WindowState {
-    // 如果窗口已销毁，则返回之前的状态或默认状态
-    if (win.isDestroyed()) {
-      return (
-        this.savedState || {
-          width: DEFAULT_MAIN_WIDTH,
-          height: DEFAULT_MAIN_HEIGHT,
-          isMaximized: false
-        }
-      );
-    }
-
-    // 检查是否是mini模式窗口（根据窗口大小判断）
-    // 注意展开播放列表后的 mini 窗口是 340x400，也不能当普通窗口持久化，
-    // 否则污染 windowState 导致下次启动主窗口尺寸异常（#242）
-    const [currentWidth, currentHeight] = win.getSize();
-    const isMiniMode =
-      currentWidth === DEFAULT_MINI_WIDTH &&
-      (currentHeight === DEFAULT_MINI_HEIGHT || currentHeight === DEFAULT_MINI_EXPANDED_HEIGHT);
-
-    const isMaximized = win.isMaximized();
-    let state: WindowState;
-
-    if (isMaximized) {
-      // 如果窗口处于最大化状态，保存最大化标志
-      // 由于 Electron 的限制，最大化状态下 getBounds() 可能不准确
-      // 所以我们尽量保留之前保存的非最大化时的大小
-      const currentBounds = win.getBounds();
-      const previousSize =
-        this.savedState && !this.savedState.isMaximized
-          ? { width: this.savedState.width, height: this.savedState.height }
-          : { width: currentBounds.width, height: currentBounds.height };
-
-      state = {
-        width: previousSize.width,
-        height: previousSize.height,
-        x: currentBounds.x,
-        y: currentBounds.y,
-        isMaximized: true
-      };
-      console.log('state IsMaximized', state);
-    } else if (win.isMinimized()) {
-      // 最小化状态下不保存窗口大小，因为可能不准确
-      console.log('state IsMinimized', this.savedState);
-      return (
-        this.savedState || {
-          width: DEFAULT_MAIN_WIDTH,
-          height: DEFAULT_MAIN_HEIGHT,
-          isMaximized: false
-        }
-      );
-    } else {
-      // 正常状态下保存当前大小和位置
-      const [width, height] = win.getSize();
-      const [x, y] = win.getPosition();
-
-      state = {
-        width,
-        height,
-        x,
-        y,
+    // Never persist native fullscreen/Space geometry or intermediate mode constraints.
+    const previousState = this.savedState ||
+      this.getWindowState() || {
+        width: DEFAULT_MAIN_WIDTH,
+        height: DEFAULT_MAIN_HEIGHT,
         isMaximized: false
       };
-      console.log('state IsNormal', state);
+    if (!canSaveWindowState(win)) return previousState;
+
+    const [width, height] = win.getSize();
+    if (
+      width === DEFAULT_MINI_WIDTH &&
+      (height === DEFAULT_MINI_HEIGHT || height === DEFAULT_MINI_EXPANDED_HEIGHT)
+    ) {
+      return previousState;
     }
 
-    // 如果是mini模式，不保存到持久化存储，只返回状态用于内存中的恢复
-    if (isMiniMode) {
-      console.log('检测到mini模式窗口，不保存到持久化存储');
-      return state;
-    }
+    // getNormalBounds also preserves the pre-fullscreen/maximized rectangle during native transitions.
+    const bounds = win.getNormalBounds();
+    const state: WindowState = {
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      isMaximized: win.isMaximized()
+    };
 
-    // 保存状态到存储（config.json 可能被外部程序短暂锁定，失败时丢弃本次写入即可）
     try {
       this.store.set(WINDOW_STATE_KEY, state);
-      console.log(`已保存窗口状态: ${JSON.stringify(state)}`);
     } catch (error) {
       console.error('保存窗口状态失败:', error);
     }
-
-    // 更新内部状态
     this.savedState = state;
-    console.log('state', state);
-
     return state;
   }
 
@@ -514,15 +368,19 @@ class WindowSizeManager {
   /**
    * 计算适合当前缩放比的缩放因子
    */
-  calculateContentZoomFactor(): number {
+  calculateContentZoomFactor(win?: BrowserWindow): number {
+    if (win && isMiniWindow(win)) return 1;
+    const userZoomFactor = this.store.get('set.contentZoomFactor') as number | undefined;
+    if (userZoomFactor) return userZoomFactor;
     // 只有在 app 准备好后才能使用screen
     if (!app.isReady()) {
       return 1;
     }
 
     try {
-      // 获取系统的缩放因子
-      const { scaleFactor } = screen.getPrimaryDisplay();
+      const { scaleFactor } = win
+        ? screen.getDisplayMatching(win.getBounds())
+        : screen.getPrimaryDisplay();
 
       // 缩放因子默认为1
       let zoomFactor = 1;
@@ -548,12 +406,6 @@ class WindowSizeManager {
         }
       }
 
-      // 获取用户的自定义缩放设置（如果有）
-      const userZoomFactor = this.store.get('set.contentZoomFactor') as number | undefined;
-      if (userZoomFactor) {
-        zoomFactor = userZoomFactor;
-      }
-
       return zoomFactor;
     } catch (error) {
       console.error('计算内容缩放因子失败:', error);
@@ -565,19 +417,10 @@ class WindowSizeManager {
    * 应用页面内容缩放
    */
   applyContentZoom(win: BrowserWindow): void {
-    const zoomFactor = this.calculateContentZoomFactor();
-    win.webContents.setZoomFactor(zoomFactor);
-
-    if (app.isReady()) {
-      try {
-        console.log(
-          `应用页面缩放因子: ${zoomFactor}, 系统缩放比: ${screen.getPrimaryDisplay().scaleFactor}`
-        );
-      } catch (error) {
-        console.error('获取系统缩放比失败:', error);
-      }
-    } else {
-      console.log(`应用页面缩放因子: ${zoomFactor}`);
+    if (win.isDestroyed()) return;
+    const zoomFactor = this.calculateContentZoomFactor(win);
+    if (win.webContents.getZoomFactor() !== zoomFactor) {
+      win.webContents.setZoomFactor(zoomFactor);
     }
   }
 
@@ -613,7 +456,7 @@ class WindowSizeManager {
     ipcMain.on('set-content-zoom', (event, zoomFactor) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) {
-        win.webContents.setZoomFactor(zoomFactor);
+        if (!isMiniWindow(win)) win.webContents.setZoomFactor(zoomFactor);
         this.store.set('set.contentZoomFactor', zoomFactor);
       }
     });
@@ -626,13 +469,16 @@ class WindowSizeManager {
       return 1;
     });
 
-    ipcMain.handle('get-system-scale-factor', () => {
+    ipcMain.handle('get-system-scale-factor', (event) => {
       if (!app.isReady()) {
         return 1;
       }
 
       try {
-        return screen.getPrimaryDisplay().scaleFactor;
+        const win = BrowserWindow.fromWebContents(event.sender);
+        return win && !win.isDestroyed()
+          ? screen.getDisplayMatching(win.getBounds()).scaleFactor
+          : screen.getPrimaryDisplay().scaleFactor;
       } catch (error) {
         console.error('获取系统缩放因子失败:', error);
         return 1;
@@ -649,7 +495,7 @@ class WindowSizeManager {
 
     ipcMain.on('resize-window', (event, width, height) => {
       const win = BrowserWindow.fromWebContents(event.sender);
-      if (win && !win.isDestroyed()) {
+      if (win && canResizeNormalWindow(win)) {
         console.log(`接收到调整窗口大小请求: ${width}x${height}`);
 
         // 确保尺寸不小于最小值
@@ -667,7 +513,7 @@ class WindowSizeManager {
 
     ipcMain.on('resize-mini-window', (event, showPlaylist) => {
       const win = BrowserWindow.fromWebContents(event.sender);
-      if (win && !win.isDestroyed()) {
+      if (win && canResizeMiniWindow(win)) {
         if (showPlaylist) {
           console.log(`扩大迷你窗口至 ${DEFAULT_MINI_WIDTH} x ${DEFAULT_MINI_EXPANDED_HEIGHT}`);
           win.setMinimumSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT);
@@ -685,10 +531,13 @@ class WindowSizeManager {
     // 只在app ready后设置显示器变化监听
     if (app.isReady()) {
       // 监听显示器变化事件
-      screen.on('display-metrics-changed', (_event, _display, changedMetrics) => {
+      screen.on('display-metrics-changed', (_event, display, changedMetrics) => {
         if (this.mainWindow && !this.mainWindow.isDestroyed()) {
           // 当缩放因子变化时，重新应用页面缩放
-          if (changedMetrics.includes('scaleFactor')) {
+          if (
+            changedMetrics.includes('scaleFactor') &&
+            screen.getDisplayMatching(this.mainWindow.getBounds()).id === display.id
+          ) {
             this.applyContentZoom(this.mainWindow);
           }
 

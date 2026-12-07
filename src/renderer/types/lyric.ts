@@ -8,11 +8,12 @@ export interface LyricConfig {
   showTranslation: boolean;
   theme: 'default' | 'light' | 'dark';
   hidePlayBar: boolean;
+  showNativeWindowButtons: boolean;
   translationEngine?: 'none' | 'opencc';
   pureModeEnabled: boolean;
   hideMiniPlayBar: boolean;
   hideLyrics: boolean;
-  focusCurrentLyric: boolean; // 聚焦当前歌词：当前行清晰放大，其余行模糊/变淡（Apple Music 风格）
+  focusCurrentLyric: boolean; // 歌词渐进模糊：中央可读区域随滚动更新，播放高亮独立保留
   contentWidth: number; // 内容区域宽度百分比
   // 移动端配置
   mobileLayout: 'default' | 'ios' | 'android';
@@ -42,6 +43,7 @@ export const DEFAULT_LYRIC_CONFIG: LyricConfig = {
   showTranslation: true,
   theme: 'default',
   hidePlayBar: true,
+  showNativeWindowButtons: true,
   hideMiniPlayBar: false,
   pureModeEnabled: false,
   hideLyrics: false,

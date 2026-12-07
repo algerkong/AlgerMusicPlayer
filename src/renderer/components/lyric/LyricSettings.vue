@@ -72,6 +72,10 @@
           <span>{{ t('settings.lyricSettings.showMiniPlayBar') }}</span>
           <input type="checkbox" v-model="showMiniPlayBar" class="toggle-switch" />
         </div>
+        <label v-if="isMac" class="setting-item">
+          <span>{{ t('settings.lyricSettings.showNativeWindowButtons') }}</span>
+          <input type="checkbox" v-model="config.showNativeWindowButtons" class="toggle-switch" />
+        </label>
 
         <div class="slider-group">
           <label class="slider-label">{{ t('settings.lyricSettings.contentWidth') }}</label>
@@ -94,14 +98,18 @@
       <!-- 文字设置 -->
       <div v-show="activeTab === 'typography'" class="space-y-4 pt-3">
         <div class="slider-group">
-          <label class="slider-label">{{ t('settings.lyricSettings.fontSize') }}</label>
+          <label class="slider-label">
+            {{ t('settings.lyricSettings.fontSize') }}
+            <span class="float-right tabular-nums">{{ config.fontSize }} px</span>
+          </label>
           <input
             type="range"
             v-model.number="config.fontSize"
             min="12"
-            max="32"
+            max="72"
             step="1"
             class="slider-emerald"
+            :aria-label="t('settings.lyricSettings.fontSize')"
           />
           <div class="slider-marks">
             <span>{{ t('settings.lyricSettings.fontSizeMarks.small') }}</span>
@@ -391,11 +399,13 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
-import { DEFAULT_LYRIC_CONFIG, LyricConfig } from '@/types/lyric';
+import { useNativeTitlebar } from '@/hooks/useNativeTitlebar';
+import type { LyricConfig } from '@/types/lyric';
 import { readLyricConfig, writeLyricConfig } from '@/utils/lyricConfig';
 
 const { t } = useI18n();
-const config = ref<LyricConfig>({ ...DEFAULT_LYRIC_CONFIG });
+const { isMac } = useNativeTitlebar();
+const config = ref<LyricConfig>(readLyricConfig());
 const emit = defineEmits(['themeChange']);
 const message = window.$message;
 const activeTab = ref('display');
@@ -496,11 +506,7 @@ const updateCSSVariables = (config: LyricConfig) => {
 };
 
 onMounted(() => {
-  const savedConfig = localStorage.getItem('music-full-config');
-  if (savedConfig) {
-    config.value = readLyricConfig();
-    updateCSSVariables(config.value);
-  }
+  updateCSSVariables(config.value);
 });
 
 defineExpose({

@@ -13,6 +13,13 @@ import { join } from 'path';
 
 import { getSharedStore } from './config';
 import {
+  canResizeNormalWindow,
+  getWindowModeController,
+  initializeWindowMode,
+  isMiniWindow
+} from './window-mode';
+import type { WindowState } from './window-size';
+import {
   applyContentZoom,
   applyInitialState,
   calculateMinimumWindowSize,
@@ -23,8 +30,7 @@ import {
   getWindowOptions,
   getWindowState,
   initWindowSizeHandlers,
-  saveWindowState,
-  WindowState
+  saveWindowState
 } from './window-size';
 
 const store = getSharedStore();
@@ -33,17 +39,102 @@ const store = getSharedStore();
 let mainWindowInstance: BrowserWindow | null = null;
 let isPlaying = false;
 let isAppQuitting = false;
-// 保存迷你模式前的窗口状态
-let preMiniModeState: WindowState = {
-  width: DEFAULT_MAIN_WIDTH,
-  height: DEFAULT_MAIN_HEIGHT,
-  x: undefined,
-  y: undefined,
-  isMaximized: false
-};
 // 保存 macOS 下最大化（铺满工作区）前的正常窗口位置与大小
 let macPreMaximizedBounds: Electron.Rectangle | null = null;
 let isMacWorkAreaMaximized = false;
+
+type LyricWindowControlsState = { scopeId: number; active: boolean; showButtons: boolean };
+const lyricWindowControls = new WeakMap<BrowserWindow, LyricWindowControlsState>();
+
+function applyNativeWindowButtonVisibility(win: BrowserWindow): void {
+  if (process.platform !== 'darwin' || win.isDestroyed()) return;
+  const lyricControls = lyricWindowControls.get(win);
+  win.setWindowButtonVisibility(
+    !isMiniWindow(win) && (!lyricControls?.active || lyricControls.showButtons)
+  );
+}
+
+function getWindowController(win: BrowserWindow) {
+  const existingController = getWindowModeController(win);
+  if (existingController) return existingController;
+  let preMiniModeState: WindowState = getWindowState() || {
+    width: DEFAULT_MAIN_WIDTH,
+    height: DEFAULT_MAIN_HEIGHT,
+    isMaximized: false
+  };
+
+  return initializeWindowMode(win, {
+    captureNormalState: () => {
+      preMiniModeState = saveWindowState(win);
+      if (win.isFullScreen() || getWindowModeController(win)?.isFullScreenTransitioning) {
+        preMiniModeState = { ...win.getNormalBounds(), isMaximized: preMiniModeState.isMaximized };
+      }
+      if (process.platform === 'darwin' && isMacWorkAreaMaximized && macPreMaximizedBounds) {
+        preMiniModeState = { ...macPreMaximizedBounds, isMaximized: true };
+      }
+    },
+    enterMini: () => {
+      const display = screen.getDisplayMatching(win.getBounds());
+      const { width, x, y } = display.workArea;
+      isMacWorkAreaMaximized = false;
+      win.unmaximize();
+      if (process.platform === 'darwin') {
+        win.setFullScreenable(false);
+        applyNativeWindowButtonVisibility(win);
+      }
+      win.setMinimumSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT);
+      win.setMaximumSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT);
+      win.setSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT, false);
+      win.setPosition(x + width - DEFAULT_MINI_WIDTH - 20, y + 20, false);
+      win.setAlwaysOnTop(true);
+      win.setSkipTaskbar(false);
+      win.setResizable(false);
+      win.webContents.setZoomFactor(1);
+      win.webContents.send('navigate', '/mini');
+      win.webContents.send('mini-mode', true);
+    },
+    restoreMain: () => {
+      win.setResizable(true);
+      win.setMaximumSize(0, 0);
+      const { minWidth, minHeight } = calculateMinimumWindowSize();
+      win.setMinimumSize(minWidth, minHeight);
+      win.setAlwaysOnTop(false);
+      win.setSkipTaskbar(false);
+      if (process.platform === 'darwin') {
+        win.setFullScreenable(true);
+        applyNativeWindowButtonVisibility(win);
+      }
+
+      if (preMiniModeState.x !== undefined && preMiniModeState.y !== undefined) {
+        win.setBounds(
+          {
+            x: preMiniModeState.x,
+            y: preMiniModeState.y,
+            width: preMiniModeState.width,
+            height: preMiniModeState.height
+          },
+          false
+        );
+      } else {
+        win.setSize(preMiniModeState.width, preMiniModeState.height, false);
+        win.center();
+      }
+      if (preMiniModeState.isMaximized) {
+        if (process.platform === 'darwin') {
+          macPreMaximizedBounds = win.getBounds();
+          isMacWorkAreaMaximized = true;
+          win.setBounds(screen.getDisplayMatching(macPreMaximizedBounds).workArea, false);
+          win.webContents.send('window-maximized-state', true);
+        } else {
+          win.maximize();
+        }
+      }
+      applyContentZoom(win);
+      win.webContents.send('navigate', '/');
+      win.webContents.send('mini-mode', false);
+    }
+  });
+}
 
 export function isWindowMaximized(win: BrowserWindow): boolean {
   if (!win || win.isDestroyed()) return false;
@@ -71,14 +162,17 @@ export function isWindowMaximized(win: BrowserWindow): boolean {
 
 export function toggleWindowMaximize(win: BrowserWindow): void {
   if (!win || win.isDestroyed()) return;
+  const controller = getWindowController(win);
+  if (win.isFullScreen() || controller.isFullScreenTransitioning) {
+    controller.setFullScreen(false);
+    return;
+  }
+  if (controller.isMiniMode || controller.isChangingMode) {
+    controller.setMiniMode(false);
+    return;
+  }
 
   if (process.platform === 'darwin') {
-    // 若当前处于全屏，先退出全屏
-    if (win.isFullScreen()) {
-      win.setFullScreen(false);
-      return;
-    }
-
     const currentBounds = win.getBounds();
     const display = screen.getDisplayMatching(currentBounds);
     const { workArea } = display;
@@ -193,8 +287,12 @@ export function initializeWindowManager() {
 
   ipcMain.on('minimize-window', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) {
-      win.minimize();
+    if (win && !win.isDestroyed()) {
+      if (process.platform === 'darwin') {
+        getWindowController(win).minimize();
+      } else {
+        win.minimize();
+      }
     }
   });
 
@@ -218,8 +316,36 @@ export function initializeWindowManager() {
   ipcMain.on('toggle-fullscreen', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win && !win.isDestroyed()) {
-      win.setFullScreen(!win.isFullScreen());
+      getWindowController(win).toggleFullScreen();
     }
+  });
+
+  ipcMain.on('lyric-window-controls', (event, scopeId, action, showButtons) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (
+      process.platform !== 'darwin' ||
+      !win ||
+      win !== mainWindowInstance ||
+      win.isDestroyed() ||
+      event.senderFrame !== win.webContents.mainFrame ||
+      !Number.isFinite(scopeId) ||
+      scopeId <= 0 ||
+      typeof showButtons !== 'boolean'
+    ) {
+      return;
+    }
+
+    const current = lyricWindowControls.get(win);
+    if (action === 'enter' && scopeId > (current?.scopeId ?? 0)) {
+      lyricWindowControls.set(win, { scopeId, active: true, showButtons });
+    } else if (current?.active && current.scopeId === scopeId) {
+      if (action === 'update') current.showButtons = showButtons;
+      else if (action === 'leave') current.active = false;
+      else return;
+    } else {
+      return;
+    }
+    applyNativeWindowButtonVisibility(win);
   });
 
   ipcMain.on('close-window', (event) => {
@@ -250,108 +376,12 @@ export function initializeWindowManager() {
 
   ipcMain.on('mini-window', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) {
-      // 保存当前窗口状态，以便之后恢复
-      preMiniModeState = saveWindowState(win);
-      console.log('保存正常模式状态用于恢复:', JSON.stringify(preMiniModeState));
-
-      // 获取屏幕工作区尺寸
-      const display = screen.getDisplayMatching(win.getBounds());
-      const { width: screenWidth, x: screenX } = display.workArea;
-
-      // 设置迷你窗口的大小和位置
-      win.unmaximize();
-      win.setMinimumSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT);
-      win.setMaximumSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT);
-      win.setSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT, false); // 禁用动画
-      // 将迷你窗口放在工作区的右上角，留出一些边距
-      win.setPosition(
-        screenX + screenWidth - DEFAULT_MINI_WIDTH - 20,
-        display.workArea.y + 20,
-        false
-      );
-      win.setAlwaysOnTop(true);
-      win.setSkipTaskbar(false);
-      win.setResizable(false);
-
-      // 导航到迷你模式路由
-      win.webContents.send('navigate', '/mini');
-
-      // 发送事件到渲染进程，通知切换到迷你模式
-      win.webContents.send('mini-mode', true);
-
-      // 迷你窗口使用默认的缩放比
-      win.webContents.setZoomFactor(1);
-    }
+    if (win && !win.isDestroyed()) getWindowController(win).setMiniMode(true);
   });
 
-  // 恢复窗口
   ipcMain.on('restore-window', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    // 窗口可能已在关闭/退出的过程中被销毁，此时调用窗口方法会抛异常
-    if (win && !win.isDestroyed()) {
-      // 恢复窗口的大小调整功能
-      win.setResizable(true);
-      win.setMaximumSize(0, 0); // 取消最大尺寸限制
-
-      console.log('从迷你模式恢复，使用保存的状态:', JSON.stringify(preMiniModeState));
-
-      // 设置适当的最小尺寸
-      const { minWidth, minHeight } = calculateMinimumWindowSize();
-      win.setMinimumSize(minWidth, minHeight);
-
-      // 恢复窗口状态
-      win.setAlwaysOnTop(false);
-      win.setSkipTaskbar(false);
-
-      // 导航回主页面
-      win.webContents.send('navigate', '/');
-
-      // 发送事件到渲染进程，通知退出迷你模式
-      win.webContents.send('mini-mode', false);
-
-      // 应用保存的状态
-      setTimeout(() => {
-        if (win.isDestroyed()) {
-          return;
-        }
-
-        // 如果有保存的位置，则应用
-        if (preMiniModeState.x !== undefined && preMiniModeState.y !== undefined) {
-          win.setPosition(preMiniModeState.x, preMiniModeState.y, false);
-        } else {
-          win.center();
-        }
-
-        // 使用存储的迷你模式前的状态
-        if (preMiniModeState.isMaximized) {
-          win.maximize();
-        } else {
-          // 设置正确的窗口大小
-          win.setSize(preMiniModeState.width, preMiniModeState.height, false);
-        }
-
-        // 应用页面缩放
-        applyContentZoom(win);
-
-        // 确保窗口大小被正确应用
-        setTimeout(() => {
-          if (!win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
-            // 再次验证窗口大小
-            const [width, height] = win.getSize();
-            if (
-              Math.abs(width - preMiniModeState.width) > 2 ||
-              Math.abs(height - preMiniModeState.height) > 2
-            ) {
-              console.log(
-                `恢复后窗口大小不一致，再次调整: 当前=${width}x${height}, 目标=${preMiniModeState.width}x${preMiniModeState.height}`
-              );
-              win.setSize(preMiniModeState.width, preMiniModeState.height, false);
-            }
-          }
-        }, 150);
-      }, 50);
-    }
+    if (win && !win.isDestroyed()) getWindowController(win).setMiniMode(false);
   });
 
   ipcMain.on('update-play-state', (_, playing: boolean) => {
@@ -411,6 +441,16 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
 
   // 创建窗口
   const mainWindow = new BrowserWindow(options);
+  getWindowController(mainWindow);
+  applyNativeWindowButtonVisibility(mainWindow);
+  const resetLyricWindowControls = () => {
+    lyricWindowControls.delete(mainWindow);
+    applyNativeWindowButtonVisibility(mainWindow);
+  };
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) resetLyricWindowControls();
+  });
+  mainWindow.webContents.on('render-process-gone', resetLyricWindowControls);
   const syncMaximizedState = () => {
     if (!mainWindow.isDestroyed()) {
       mainWindow.webContents.send('window-maximized-state', isWindowMaximized(mainWindow));
@@ -419,6 +459,7 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
 
   const syncFullScreenState = () => {
     if (!mainWindow.isDestroyed()) {
+      applyNativeWindowButtonVisibility(mainWindow);
       mainWindow.webContents.send('window-fullscreen-state', mainWindow.isFullScreen());
       mainWindow.webContents.send('window-maximized-state', isWindowMaximized(mainWindow));
     }
@@ -431,7 +472,11 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
 
   // 监听 macOS 下用户拖动/改变窗口尺寸，若脱离了全屏工作区则自动重置最大化状态
   mainWindow.on('resize', () => {
-    if (process.platform === 'darwin' && isMacWorkAreaMaximized && !mainWindow.isFullScreen()) {
+    if (
+      process.platform === 'darwin' &&
+      isMacWorkAreaMaximized &&
+      canResizeNormalWindow(mainWindow)
+    ) {
       const bounds = mainWindow.getBounds();
       const display = screen.getDisplayMatching(bounds);
       const { workArea } = display;
@@ -483,17 +528,10 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
     });
   };
 
-  // 移除菜单
-  mainWindow.removeMenu();
+  // Windows / Linux retain their frameless client layout; macOS keeps the application menu.
+  if (process.platform !== 'darwin') mainWindow.removeMenu();
 
-  // 应用初始状态 (例如最大化状态)
   applyInitialState(mainWindow);
-
-  // 更新 preMiniModeState，以便迷你模式可以正确恢复
-  const savedState = getWindowState();
-  if (savedState) {
-    preMiniModeState = { ...savedState };
-  }
 
   mainWindow.on('show', () => {
     setThumbarButtons(mainWindow);
@@ -514,37 +552,11 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
   });
 
   mainWindow.on('ready-to-show', () => {
-    const [width, height] = mainWindow.getSize();
-    console.log(`窗口显示前的大小: ${width}x${height}`);
-
-    // 强制确保窗口使用正确的大小
-    if (savedState && !savedState.isMaximized) {
-      mainWindow.setSize(savedState.width, savedState.height, false);
-    }
-
     // 显示窗口
     mainWindow.show();
     syncMaximizedState();
     // 应用页面内容缩放
     applyContentZoom(mainWindow);
-
-    // 再次检查窗口大小是否正确应用
-    setTimeout(() => {
-      if (!mainWindow.isDestroyed() && !mainWindow.isMaximized()) {
-        const [currentWidth, currentHeight] = mainWindow.getSize();
-        if (savedState && !savedState.isMaximized) {
-          if (
-            Math.abs(currentWidth - savedState.width) > 2 ||
-            Math.abs(currentHeight - savedState.height) > 2
-          ) {
-            console.log(
-              `窗口大小不匹配，再次调整: 当前=${currentWidth}x${currentHeight}, 目标=${savedState.width}x${savedState.height}`
-            );
-            mainWindow.setSize(savedState.width, savedState.height, false);
-          }
-        }
-      }
-    }, 100);
   });
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {

@@ -14,6 +14,12 @@ interface API {
   toggleFullScreen: () => void;
   isFullScreen: () => Promise<boolean>;
   onWindowFullScreenState: (callback: (fullscreen: boolean) => void) => () => void;
+  beginLyricWindowControls: (showButtons: boolean) => number;
+  setLyricWindowControls: (
+    scopeId: number,
+    action: 'update' | 'leave',
+    showButtons: boolean
+  ) => void;
   close: () => void;
   quitApp: () => void;
   dragStart: (data: any) => void;

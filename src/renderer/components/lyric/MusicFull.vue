@@ -15,7 +15,12 @@
       class="background-layer"
       :style="backgroundImageStyle"
     ></div>
-    <div id="drawer-target" :class="[config.theme]" class="relative z-10">
+    <div
+      id="drawer-target"
+      :class="[config.theme, { 'native-mac-window': isMac }]"
+      :style="lyricTypographyStyle"
+      class="relative z-10"
+    >
       <!-- 左侧关闭按钮 -->
       <div
         class="control-left absolute top-8 left-8 z-[9999] flex items-center gap-2"
@@ -24,12 +29,12 @@
         <div class="control-btn" @click="closeMusicFull">
           <i class="ri-arrow-down-s-line"></i>
         </div>
-        <!-- 窗口控制（#492）：抽屉铺满 layout-main 会遮住标题栏，这里补上等价的最小化/关闭入口 -->
+        <!-- macOS 使用原生窗口按钮；全屏下补充系统不提供的最小化入口 -->
         <template v-if="isElectron && !isMobile">
-          <div class="control-btn" @click="minimizeWindow">
+          <div v-if="!isMac || isNativeFullScreen" class="control-btn" @click="minimizeWindow">
             <i class="iconfont icon-minisize"></i>
           </div>
-          <div class="control-btn" @click="requestClose">
+          <div v-if="!isMac" class="control-btn" @click="requestClose">
             <i class="iconfont icon-close"></i>
           </div>
         </template>
@@ -168,12 +173,14 @@
           <n-layout
             ref="lrcSider"
             class="music-lrc"
+            :class="{ 'lyric-focus': config.focusCurrentLyric }"
             :native-scrollbar="false"
+            @scroll="handleScroll"
             @mouseover="mouseOverLayout"
             @mouseleave="mouseLeaveLayout"
           >
             <!-- 歌曲信息 -->
-            <div class="music-lrc-container">
+            <div ref="lrcContainer" class="music-lrc-container">
               <div
                 v-if="config.hideCover"
                 class="music-info-header"
@@ -204,7 +211,7 @@
                 :id="`music-lrc-text-${index}`"
                 :key="index"
                 class="music-lrc-text"
-                :style="getFocusStyle(index)"
+                :data-lyric-line="index"
                 :class="{
                   'now-text': index === nowIndex,
                   'hover-text': item.text && item.startTime !== -1
@@ -259,7 +266,7 @@
 </template>
 
 <script setup lang="ts">
-import { useDebounceFn } from '@vueuse/core';
+import { useDebounceFn, useResizeObserver } from '@vueuse/core';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
@@ -283,17 +290,21 @@ import {
 } from '@/hooks/MusicHook';
 import { useArtist } from '@/hooks/useArtist';
 import { useLyricBackground } from '@/hooks/useLyricBackground';
-import { useWindowControls } from '@/hooks/useWindowControls';
+import { useLyricFocus } from '@/hooks/useLyricFocus';
+import { useNativeTitlebar } from '@/hooks/useNativeTitlebar';
+import { useLyricWindowControls, useWindowControls } from '@/hooks/useWindowControls';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
-import { DEFAULT_LYRIC_CONFIG, LyricConfig } from '@/types/lyric';
+import type { LyricConfig } from '@/types/lyric';
 import { getImgUrl, isElectron, isMobile } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
 import { LYRIC_CONFIG_CHANGE_EVENT, readLyricConfig, writeLyricConfig } from '@/utils/lyricConfig';
 
 const { t } = useI18n();
+const { isMac, isFullScreen: isNativeFullScreen, nativeTitlebarStyle } = useNativeTitlebar();
 // 定义 refs
 const lrcSider = ref<any>(null);
+const lrcContainer = ref<HTMLElement>();
 const isMouse = ref(false);
 const { currentBackground, applyBackground } = useLyricBackground();
 
@@ -348,7 +359,14 @@ const lyricSettingsRef = ref<InstanceType<typeof LyricSettings>>();
 const isSongChanging = ref(false);
 const isFullScreen = ref(false);
 
-const config = ref<LyricConfig>({ ...DEFAULT_LYRIC_CONFIG });
+const config = ref<LyricConfig>(readLyricConfig());
+const lyricTypographyStyle = computed(() => ({
+  ...nativeTitlebarStyle.value,
+  '--lyric-font-size': `${config.value.fontSize}px`,
+  '--lyric-font-weight': config.value.fontWeight,
+  '--lyric-letter-spacing': `${config.value.letterSpacing}px`,
+  '--lyric-line-height': config.value.lineHeight
+}));
 
 watch(
   () => lyricSettingsRef.value?.config,
@@ -469,6 +487,23 @@ const isVisible = computed({
   set: (value) => emit('update:modelValue', value)
 });
 
+useLyricWindowControls(
+  isVisible,
+  computed(() => config.value.showNativeWindowButtons)
+);
+
+const lyricScroller = computed<HTMLElement | null>(
+  () => lrcSider.value?.$el?.querySelector('.n-scrollbar-container') ?? null
+);
+useLyricFocus({
+  scroller: lyricScroller,
+  content: lrcContainer,
+  enabled: () => isVisible.value && config.value.focusCurrentLyric,
+  lyrics: lrcArray,
+  activeIndex: nowIndex,
+  config
+});
+
 // 歌词滚动方法
 const lrcScroll = (behavior: ScrollBehavior = 'smooth', forceTop: boolean = false) => {
   if (!isVisible.value || !lrcSider.value || !supportAutoScroll.value) return;
@@ -487,7 +522,9 @@ const lrcScroll = (behavior: ScrollBehavior = 'smooth', forceTop: boolean = fals
   if (nowEl) {
     const containerHeight = lrcSider.value.$el.clientHeight;
     const elementTop = nowEl.offsetTop;
-    const scrollTop = elementTop - containerHeight / 2 + nowEl.clientHeight / 2;
+    // 从顶部缩放并按绘制高度对齐，长段落的开头不会被放大移出可读区域。
+    const visibleLineHeight = Math.min(nowEl.getBoundingClientRect().height, containerHeight * 0.7);
+    const scrollTop = elementTop - containerHeight / 2 + visibleLineHeight / 2;
 
     lrcSider.value.scrollTo({
       top: scrollTop,
@@ -497,6 +534,12 @@ const lrcScroll = (behavior: ScrollBehavior = 'smooth', forceTop: boolean = fals
 };
 
 const debouncedLrcScroll = useDebounceFn(lrcScroll, 200);
+
+useResizeObserver([lrcSider, lrcContainer], () => {
+  if (!isSongChanging.value) {
+    debouncedLrcScroll('instant');
+  }
+});
 
 const mouseOverLayout = () => {
   if (isMobile.value) {
@@ -592,36 +635,7 @@ const getLrcStyle = (index: number) => {
 
   // 非当前播放的歌词，使用普通颜色
   return {
-    color: colors.primary
-  };
-};
-
-// Apple Music 风格聚焦效果（#750）：
-// 当前播放行清晰、放大、明亮并带柔和光晕；其余行随距离渐远而更模糊、更淡。
-// 光晕用父元素 drop-shadow 而非 text-shadow：background-clip: text 下 text-shadow
-// 会绘制在渐变填充之上，糊掉卡拉OK进度；drop-shadow 还能同时覆盖逐字歌词行。
-const FOCUS_LINE_LEVELS = [
-  { opacity: 1, blur: 0 }, // 当前行
-  { opacity: 0.5, blur: 1 },
-  { opacity: 0.32, blur: 1.9 },
-  { opacity: 0.22, blur: 2.8 } // 距离 >= 3 的行
-];
-
-const getFocusStyle = (index: number) => {
-  if (!config.value.focusCurrentLyric) return {};
-
-  const colors = textColors.value || getTextColors();
-  const distance = Math.abs(index - nowIndex.value);
-  const level = FOCUS_LINE_LEVELS[Math.min(distance, FOCUS_LINE_LEVELS.length - 1)];
-
-  return {
-    opacity: level.opacity,
-    // 当前行不模糊、带柔和光晕；其余行按距离模糊
-    filter: distance === 0 ? `drop-shadow(0 0 12px ${colors.active}4d)` : `blur(${level.blur}px)`,
-    transform: `scale(${distance === 0 ? 1.06 : 1})`,
-    // 平滑缓动过渡，仅过渡聚焦相关属性，避免干扰 hover 背景色的原有节奏
-    transition:
-      'opacity 0.55s cubic-bezier(0.4, 0, 0.2, 1), filter 0.55s cubic-bezier(0.4, 0, 0.2, 1), transform 0.55s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.3s ease'
+    color: focusOn ? colors.active : colors.primary
   };
 };
 
@@ -631,7 +645,7 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   // 如果不是当前行，返回普通样式
   if (lineIndex !== nowIndex.value) {
     return {
-      color: colors.primary,
+      color: config.value.focusCurrentLyric ? colors.active : colors.primary,
       transition: 'color 0.3s ease',
       // 重置背景相关属性
       backgroundImage: 'none',
@@ -723,10 +737,9 @@ watch(
 );
 
 // 监听滚动事件
-const handleScroll = () => {
-  if (!lrcSider.value || !config.value.hideCover) return;
-  const { scrollTop } = lrcSider.value.$el;
-  showStickyHeader.value = scrollTop > 100;
+const handleScroll = (event: Event) => {
+  if (!config.value.hideCover) return;
+  showStickyHeader.value = (event.target as HTMLElement).scrollTop > 100;
 };
 
 const playerStore = usePlayerStore();
@@ -780,9 +793,6 @@ const handleFullScreenChange = () => {
 
 // 添加滚动监听和全屏状态监听
 onMounted(() => {
-  if (lrcSider.value?.$el) {
-    lrcSider.value.$el.addEventListener('scroll', handleScroll);
-  }
   document.addEventListener('fullscreenchange', handleFullScreenChange);
   window.addEventListener(LYRIC_CONFIG_CHANGE_EVENT, handleLyricConfigChange);
 
@@ -799,9 +809,6 @@ onMounted(() => {
 // 移除滚动监听和全屏状态监听
 onBeforeUnmount(() => {
   removeFullScreenListener?.();
-  if (lrcSider.value?.$el) {
-    lrcSider.value.$el.removeEventListener('scroll', handleScroll);
-  }
   document.removeEventListener('fullscreenchange', handleFullScreenChange);
   window.removeEventListener(LYRIC_CONFIG_CHANGE_EVENT, handleLyricConfigChange);
   // 退出全屏模式
@@ -841,17 +848,6 @@ watch(
     document.documentElement.style.setProperty('--lyric-line-height', newLineHeight.toString());
   }
 );
-
-// 加载保存的配置
-onMounted(() => {
-  const savedConfig = localStorage.getItem('music-full-config');
-  if (savedConfig) {
-    config.value = readLyricConfig();
-  }
-  if (lrcSider.value?.$el) {
-    lrcSider.value.$el.addEventListener('scroll', handleScroll);
-  }
-});
 
 // 添加对 playMusic.id 的监听，歌曲切换时滚动到顶部
 watch(
@@ -918,17 +914,29 @@ defineExpose({
   @apply top-0 left-0 absolute overflow-hidden rounded w-full h-full;
   animation-duration: 300ms;
 
+  &.native-mac-window {
+    .control-left,
+    .control-right,
+    .pure-mode-tip-highlight {
+      top: calc(var(--native-titlebar-height) + 1rem);
+    }
+
+    .pure-mode-tip-bubble {
+      top: calc(var(--native-titlebar-height) + 3.75rem);
+    }
+  }
+
   .content-wrapper {
     @apply grid items-center mx-auto h-full;
-    grid-template-columns: minmax(300px, 40%) 1fr;
+    grid-template-columns: minmax(300px, 40%) minmax(0, 1fr);
     gap: 4rem;
     max-width: 1600px;
     padding: 2rem;
     transition: width 0.3s ease;
 
     @media (max-width: 1024px) {
-      grid-template-columns: 1fr;
-      grid-template-rows: auto 1fr;
+      grid-template-columns: minmax(0, 40%) minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
       gap: 2rem;
     }
   }
@@ -938,7 +946,7 @@ defineExpose({
     transition: all 0.3s ease;
 
     &.only-cover {
-      @apply col-span-2;
+      @apply col-span-full;
 
       .img-container {
         @apply w-[60vh] aspect-square;
@@ -971,9 +979,11 @@ defineExpose({
 
   .right-side {
     @apply flex flex-col justify-center h-full relative overflow-hidden;
+    min-width: 0;
+    min-height: 0;
 
     &.full-width {
-      @apply col-span-2;
+      @apply col-span-full;
     }
 
     &.center {
@@ -983,7 +993,8 @@ defineExpose({
 
       .music-lrc-text {
         @apply text-center;
-        transform-origin: center center;
+        margin-inline: auto;
+        transform-origin: center top;
       }
 
       .word-by-word-lyric {
@@ -1012,6 +1023,29 @@ defineExpose({
         transparent 100%
       );
 
+      &.lyric-focus .music-lrc-text[data-lyric-line] {
+        opacity: var(--lyric-focus-opacity, 0.72);
+        filter: blur(var(--lyric-focus-blur, 0px));
+        transition:
+          opacity 160ms linear,
+          filter 160ms linear,
+          transform 0.3s ease,
+          background-color 0.3s ease;
+
+        &.now-text {
+          opacity: 1;
+          filter: none;
+        }
+
+        .music-lrc-text-tr {
+          color: var(--text-color-active);
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          transition: none;
+        }
+      }
+
       .music-info-header {
         @apply mb-8;
 
@@ -1036,13 +1070,18 @@ defineExpose({
       @apply text-2xl cursor-pointer font-bold px-4 py-3;
       font-family: var(--current-font-family);
       font-weight: var(--lyric-font-weight, bold) !important;
-      transition: all 0.3s ease;
+      transition:
+        opacity 0.3s ease,
+        transform 0.3s ease,
+        filter 0.3s ease,
+        background-color 0.3s ease;
       background-color: transparent;
       font-size: var(--lyric-font-size, 22px) !important;
       letter-spacing: var(--lyric-letter-spacing, 0) !important;
       line-height: var(--lyric-line-height, 2) !important;
+      overflow-wrap: anywhere;
       opacity: 0.6;
-      transform-origin: left center;
+      transform-origin: left top;
       // 当前行会被 scale 放大（常规 1.05 / 聚焦 1.06），预留宽度避免长歌词右端被容器裁切；
       // transform 不影响布局换行，各行换行宽度保持一致，行切换时不会重新折行
       max-width: 94.3%;
@@ -1054,6 +1093,7 @@ defineExpose({
 
       &.no-scroll-tip {
         @apply text-base opacity-60 cursor-default py-2;
+        font-size: 1rem !important;
         color: var(--text-color-primary);
         font-weight: normal;
 
@@ -1073,7 +1113,8 @@ defineExpose({
       }
 
       &-tr {
-        @apply font-normal;
+        font-size: 0.75em;
+        font-weight: inherit;
         opacity: 0.7;
         color: var(--text-color-primary);
       }
@@ -1084,6 +1125,8 @@ defineExpose({
 
         .lyric-word {
           @apply inline-block;
+          min-width: 0;
+          max-width: 100%;
           padding-right: 0;
           font-weight: inherit;
           font-size: inherit;
@@ -1102,7 +1145,7 @@ defineExpose({
     .hover-text {
       &:hover {
         @apply font-bold rounded-xl;
-        // 聚焦模式下模糊/变淡是内联样式，优先级高于类，需 !important 取消，便于阅读与点击定位
+        // 浏览时保持悬停行清晰，便于阅读与点击定位。
         opacity: 1 !important;
         filter: none !important;
         background-color: var(--hover-bg-color);

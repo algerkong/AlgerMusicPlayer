@@ -1,4 +1,4 @@
-import { type Ref, ref } from 'vue';
+import { onBeforeUnmount, onMounted, type Ref, ref, watch } from 'vue';
 
 import { useSettingsStore } from '@/store/modules/settings';
 import { isElectron } from '@/utils';
@@ -96,4 +96,41 @@ export const useWindowControls = (): WindowControls => {
     requestClose,
     confirmCloseAction
   };
+};
+
+/** Restrict the native-button preference to the mounted, visible lyric screen. */
+export const useLyricWindowControls = (
+  active: Readonly<Ref<boolean>>,
+  showButtons: Readonly<Ref<boolean>>
+): void => {
+  if (!isElectron || window.electron.ipcRenderer.sendSync('get-platform') !== 'darwin') return;
+
+  let scopeId: number | undefined;
+  let stopWatching: (() => void) | undefined;
+  const release = () => {
+    if (scopeId === undefined) return;
+    window.api.setLyricWindowControls(scopeId, 'leave', true);
+    scopeId = undefined;
+  };
+
+  onMounted(() => {
+    stopWatching = watch(
+      [active, showButtons],
+      ([visible, show]) => {
+        if (!visible) {
+          release();
+        } else if (scopeId === undefined) {
+          scopeId = window.api.beginLyricWindowControls(show);
+        } else {
+          window.api.setLyricWindowControls(scopeId, 'update', show);
+        }
+      },
+      { immediate: true, flush: 'sync' }
+    );
+  });
+
+  onBeforeUnmount(() => {
+    stopWatching?.();
+    release();
+  });
 };

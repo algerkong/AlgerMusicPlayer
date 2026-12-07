@@ -336,10 +336,11 @@ export default {
     centerDisplay: '居中显示',
     showTranslation: '显示翻译',
     hideLyrics: '隐藏歌词',
-    focusCurrentLyric: '聚焦当前歌词',
+    focusCurrentLyric: '歌词渐进模糊',
     hidePlayBar: '隐藏播放栏',
     hideMiniPlayBar: '隐藏迷你播放栏',
     showMiniPlayBar: '显示迷你播放栏',
+    showNativeWindowButtons: '显示 macOS 窗口按钮',
     backgroundTheme: '背景主题',
     themeOptions: {
       default: '默认',

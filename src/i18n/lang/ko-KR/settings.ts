@@ -342,10 +342,11 @@ export default {
     centerDisplay: '중앙 표시',
     showTranslation: '번역 표시',
     hideLyrics: '가사 숨기기',
-    focusCurrentLyric: '현재 가사 포커스',
+    focusCurrentLyric: '가사 점진적 흐림 효과',
     hidePlayBar: '재생바 숨기기',
     hideMiniPlayBar: '미니 재생바 숨기기',
     showMiniPlayBar: '미니 재생바 표시',
+    showNativeWindowButtons: 'macOS 창 버튼 표시',
     backgroundTheme: '배경 테마',
     themeOptions: {
       default: '기본',

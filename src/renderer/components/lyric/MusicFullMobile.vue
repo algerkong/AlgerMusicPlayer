@@ -9,6 +9,7 @@
   >
     <div
       id="mobile-drawer-target"
+      :style="lyricTypographyStyle"
       :class="[
         config.theme,
         `cover-style-${config.mobileCoverStyle}`,
@@ -68,6 +69,7 @@
           <div
             ref="lyricsScrollerRef"
             class="lyrics-scroller"
+            :class="{ 'lyric-focus': config.focusCurrentLyric }"
             @touchstart="handleTouchStart"
             @touchmove="handleTouchMove"
             @touchend="handleTouchEnd"
@@ -83,6 +85,7 @@
               :key="index"
               :id="`lyric-line-${index}`"
               class="lyric-line"
+              :data-lyric-line="index"
               :class="{
                 'now-text': index === nowIndex,
                 'hover-text': item.text && item.startTime !== -1
@@ -166,7 +169,12 @@
             <!-- 歌词区域 -->
             <div class="lyrics-container" v-if="!config.hideLyrics" @click="showFullLyricScreen">
               <div v-if="lrcArray.length > 0" class="lyrics-wrapper">
-                <div v-for="(line, idx) in visibleLyrics" :key="idx" class="lyric-line">
+                <div
+                  v-for="(line, idx) in visibleLyrics"
+                  :key="idx"
+                  class="lyric-line"
+                  :class="{ 'now-text': line.originalIndex === nowIndex }"
+                >
                   <!-- 逐字歌词显示 -->
                   <div
                     v-if="line.hasWordByWord && line.words && line.words.length > 0"
@@ -273,6 +281,7 @@
           <div
             ref="landscapeLyricsRef"
             class="landscape-lyrics-scroller"
+            :class="{ 'lyric-focus': config.focusCurrentLyric }"
             @touchstart="handleTouchStart"
             @touchmove="handleTouchMove"
             @touchend="handleTouchEnd"
@@ -288,6 +297,7 @@
               :key="index"
               :id="`landscape-lyric-line-${index}`"
               class="lyric-line"
+              :data-lyric-line="index"
               :class="{
                 'now-text': index === nowIndex,
                 'hover-text': item.text && item.startTime !== -1
@@ -417,10 +427,12 @@ import {
 } from '@/hooks/MusicHook';
 import { useArtist } from '@/hooks/useArtist';
 import { useLyricBackground } from '@/hooks/useLyricBackground';
+import { useLyricFocus } from '@/hooks/useLyricFocus';
 import { usePlayMode } from '@/hooks/usePlayMode';
+import { useLyricWindowControls } from '@/hooks/useWindowControls';
 import { audioService } from '@/services/audioService';
 import { usePlayerStore } from '@/store/modules/player';
-import { DEFAULT_LYRIC_CONFIG, LyricConfig } from '@/types/lyric';
+import type { LyricConfig } from '@/types/lyric';
 import { getImgUrl, secondToMinute } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
 import { LYRIC_CONFIG_CHANGE_EVENT, readLyricConfig } from '@/utils/lyricConfig';
@@ -890,7 +902,13 @@ const handleThumbTouchEnd = (e: TouchEvent) => {
 const { isDark, applyBackground } = useLyricBackground({
   writeBgColor: () => playerStore.playMusic.primaryColor || undefined
 });
-const config = ref<LyricConfig>({ ...DEFAULT_LYRIC_CONFIG });
+const config = ref<LyricConfig>(readLyricConfig());
+const lyricTypographyStyle = computed(() => ({
+  '--lyric-font-size': `${config.value.fontSize}px`,
+  '--lyric-font-weight': config.value.fontWeight,
+  '--lyric-letter-spacing': `${config.value.letterSpacing}px`,
+  '--lyric-line-height': config.value.lineHeight
+}));
 
 // 监听设置页等外部来源的配置变更，保持移动端播放页与设置页状态同步（#758）
 const handleLyricConfigChange = () => {
@@ -950,6 +968,19 @@ const emit = defineEmits(['update:modelValue']);
 const isVisible = computed({
   get: () => props.modelValue,
   set: (value) => emit('update:modelValue', value)
+});
+
+useLyricWindowControls(
+  isVisible,
+  computed(() => config.value.showNativeWindowButtons)
+);
+
+useLyricFocus({
+  scroller: () => (isLandscape.value ? landscapeLyricsRef.value : lyricsScrollerRef.value),
+  enabled: () => isVisible.value && config.value.focusCurrentLyric,
+  lyrics: lrcArray,
+  activeIndex: nowIndex,
+  config
 });
 
 const targetBackground = computed(() => {
@@ -1055,12 +1086,7 @@ watch(
   }
 );
 
-// 加载保存的配置
 onMounted(() => {
-  const savedConfig = localStorage.getItem('music-full-config');
-  if (savedConfig) {
-    config.value = { ...config.value, ...JSON.parse(savedConfig) };
-  }
   window.addEventListener(LYRIC_CONFIG_CHANGE_EVENT, handleLyricConfigChange);
 
   // 初始化自动滚动状态
@@ -1133,7 +1159,7 @@ const getLrcStyle = (index: number) => {
 
   // 非当前播放的歌词，使用普通颜色
   return {
-    color: colors.primary
+    color: config.value.focusCurrentLyric ? colors.active : colors.primary
   };
 };
 
@@ -1143,7 +1169,7 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   // 如果不是当前行，返回普通样式
   if (lineIndex !== nowIndex.value) {
     return {
-      color: colors.primary,
+      color: config.value.focusCurrentLyric ? colors.active : colors.primary,
       transition: 'color 0.3s ease',
       // 重置背景相关属性
       backgroundImage: 'none',
@@ -1745,8 +1771,9 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
 // 通用歌词样式
 .lyric-line {
-  @apply cursor-pointer transition-all duration-300 font-medium;
-  font-weight: 500;
+  @apply cursor-pointer transition-all duration-300;
+  font-size: var(--lyric-font-size, 22px);
+  font-weight: var(--lyric-font-weight, 500);
   letter-spacing: var(--lyric-letter-spacing, 0);
   line-height: var(--lyric-line-height, 1.6);
   color: var(--text-color-primary);
@@ -1768,7 +1795,7 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   }
 
   &.now-text {
-    @apply font-medium py-4;
+    @apply py-4;
     color: var(--text-color-active);
     opacity: 1;
   }
@@ -1778,7 +1805,9 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   }
 
   .translation {
-    @apply font-normal opacity-70 mt-1 text-base;
+    @apply opacity-70 mt-1;
+    font-size: 0.75em;
+    font-weight: inherit;
   }
 
   // 逐字歌词样式
@@ -1799,6 +1828,26 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
         background-color: rgba(255, 255, 255, 0.1);
       }
     }
+  }
+}
+
+.lyric-focus .lyric-line[data-lyric-line] {
+  color: var(--text-color-active);
+  opacity: var(--lyric-focus-opacity, 0.72);
+  filter: blur(var(--lyric-focus-blur, 0px));
+  transition:
+    opacity 160ms linear,
+    filter 160ms linear,
+    background-color 0.3s ease;
+
+  &.now-text,
+  &:hover {
+    opacity: 1;
+    filter: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
   }
 }
 
@@ -1859,15 +1908,10 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
     .lyric-line {
       @apply px-6 py-4 text-center;
-      font-size: var(--lyric-font-size, 22px);
 
       span {
         padding-right: 10px;
       }
-    }
-
-    .now-text {
-      @apply text-2xl;
     }
   }
 }
@@ -1920,11 +1964,6 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
         .lyric-line {
           @apply px-4 py-3 text-left;
-          font-size: 26px;
-        }
-
-        .now-text {
-          @apply text-3xl;
         }
       }
     }
@@ -1959,13 +1998,13 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
         .lyric-line {
           @apply text-center py-1 transition-all duration-300 opacity-70;
 
-          &:nth-child(2) {
-            @apply text-lg font-medium opacity-100;
+          &.now-text {
+            @apply opacity-100;
             color: var(--text-color-active);
           }
 
           .translation {
-            @apply text-sm opacity-60 mt-1;
+            @apply opacity-60 mt-1;
           }
         }
       }

@@ -343,10 +343,11 @@ export default {
     centerDisplay: 'Center Display',
     showTranslation: 'Show Translation',
     hideLyrics: 'Hide Lyrics',
-    focusCurrentLyric: 'Focus Current Lyric',
+    focusCurrentLyric: 'Progressive Lyric Blur',
     hidePlayBar: 'Hide Play Bar',
     hideMiniPlayBar: 'Hide Mini Play Bar',
     showMiniPlayBar: 'Show Mini Play Bar',
+    showNativeWindowButtons: 'Show macOS Window Buttons',
     backgroundTheme: 'Background Theme',
     themeOptions: {
       default: 'Default',

@@ -341,10 +341,11 @@ export default {
     centerDisplay: '中央表示',
     showTranslation: '翻訳を表示',
     hideLyrics: '歌詞を非表示',
-    focusCurrentLyric: '現在歌詞フォーカス',
+    focusCurrentLyric: '歌詞の段階的ぼかし',
     hidePlayBar: '再生バーを非表示',
     hideMiniPlayBar: 'ミニ再生バーを非表示',
     showMiniPlayBar: 'ミニ再生バーを表示',
+    showNativeWindowButtons: 'macOS ウィンドウボタンを表示',
     backgroundTheme: '背景テーマ',
     themeOptions: {
       default: 'デフォルト',
