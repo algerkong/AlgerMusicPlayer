@@ -83,14 +83,15 @@ describe('writeMp3Tags', () => {
     expect(common).toMatchObject({
       title: '别来无恙',
       artist: '任素汐',
-      albumartist: '任素汐',
+      albumArtist: '任素汐',
       album: '浮尘几章',
       year: 2024,
-      track: { no: 3 }
+      trackNumber: 3
     });
     expect(common.picture?.[0]).toMatchObject({ format: 'image/jpeg', type: 'Cover (front)' });
     expect(Buffer.from(common.picture![0].data).equals(TAGS.cover!.data)).toBe(true);
-    expect(await readEmbeddedLyrics(file)).toBe(LRC);
+    // USLT 里的 LRC 读回时按毫秒时间轴重新生成，时间不变
+    expect(await readEmbeddedLyrics(file)).toBe('[00:01.000]别来无恙\n[00:05.500]你在心上');
     expect(await fs.promises.readdir(dir)).toEqual(['song.tmp']);
   });
 

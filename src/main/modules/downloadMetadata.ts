@@ -1,4 +1,3 @@
-import type { FlacTags } from 'flac-tagger';
 import * as mm from 'music-metadata';
 
 type DownloadTagPatch = Parameters<typeof mm.updateFile>[1];
@@ -95,30 +94,14 @@ export function buildDownloadTags(
 }
 
 /**
- * FLAC 的 Vorbis Comment。没有值的字段不写，避免文件里出现空的 TRACKNUMBER / DATE。
- */
-export function toFlacTags(tags: DownloadTags): FlacTags {
-  const tagMap: FlacTags['tagMap'] = { ARTIST: tags.artist, ALBUM: tags.album };
-  if (tags.title) tagMap.TITLE = tags.title;
-  if (tags.lyrics) tagMap.LYRICS = tags.lyrics;
-  if (tags.track) tagMap.TRACKNUMBER = String(tags.track);
-  if (tags.year) tagMap.DATE = tags.year;
-
-  return {
-    tagMap,
-    picture: tags.cover ? { buffer: tags.cover.data, mime: tags.cover.mime } : undefined
-  };
-}
-
-/**
- * music-metadata 的通用标签补丁，用于 MP3 / FLAC 以外的容器（M4A、Ogg、Opus 等），
- * 由它按容器映射到 iTunes 原子或 Vorbis Comment。
+ * music-metadata 的通用标签补丁，用于 MP3 以外的容器（FLAC、M4A、Ogg、Opus 等），
+ * 由它按容器映射到 Vorbis Comment 或 iTunes 原子。没有值的字段不写。
  */
 export function toTagPatch(tags: DownloadTags): DownloadTagPatch {
   return {
     title: tags.title,
     artist: tags.artist,
-    albumartist: tags.artist,
+    albumArtist: tags.artist,
     album: tags.album,
     track: tags.track ? { no: tags.track } : undefined,
     date: tags.year,

@@ -3,7 +3,6 @@ import crypto from 'crypto';
 import { app, BrowserWindow, ipcMain, nativeImage, Notification, shell } from 'electron';
 import Store from 'electron-store';
 import { fileTypeFromFile } from 'file-type';
-import { writeFlacTags } from 'flac-tagger';
 import * as fs from 'fs';
 import * as mm from 'music-metadata';
 import * as os from 'os';
@@ -22,7 +21,6 @@ import {
   buildDownloadTags,
   getDownloadArtistNames,
   readEmbeddedLyrics,
-  toFlacTags,
   toTagPatch
 } from './downloadMetadata';
 import { writeMp3Tags } from './id3Writer';
@@ -772,10 +770,8 @@ class DownloadManager {
       if (fileFormat === '.mp3') {
         // ID3v2.3 + ID3v1：酷狗等播放器读不了 ID3v2.4（#793）
         await writeMp3Tags(task.tempFilePath, tags);
-      } else if (fileFormat === '.flac') {
-        await writeFlacTags(toFlacTags(tags), task.tempFilePath);
       } else {
-        // M4A / Ogg / Opus 等其余容器：此前完全不写标签，导入其他播放器后只剩文件名
+        // FLAC / M4A / Ogg / Opus 等其余容器：music-metadata 按容器写入 Vorbis Comment 或 iTunes 原子
         await mm.updateFile(task.tempFilePath, toTagPatch(tags));
       }
     } catch (err) {
