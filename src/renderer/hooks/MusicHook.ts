@@ -8,9 +8,9 @@ import { playbackRequestManager } from '@/services/playbackRequestManager';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
+import { findCurrentLyricIndex, parsePlayerLyrics } from '@/utils/lyricUtils';
 import { savePlaybackProgress } from '@/utils/playerUtils';
 import { isEditableTarget } from '@/utils/shortcutKeyboard';
-import { parseLyrics } from '@/utils/yrcParser';
 
 export type MusicHookPlayer = {
   playMusic: SongResult;
@@ -114,56 +114,8 @@ let audioListenersInitialized = false;
  */
 const parseLyricsString = async (
   lyricsStr: string
-): Promise<{ lrcArray: ILyricText[]; lrcTimeArray: number[]; hasWordByWord: boolean }> => {
-  if (!lyricsStr || typeof lyricsStr !== 'string') {
-    return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-  }
-
-  try {
-    const parseResult = parseLyrics(lyricsStr);
-    console.log('parseResult', parseResult);
-
-    if (!parseResult.success) {
-      console.error('歌词解析失败:', parseResult.error.message);
-      return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-    }
-
-    const { lyrics } = parseResult.data;
-    const lrcArray: ILyricText[] = [];
-    const lrcTimeArray: number[] = [];
-    let hasWordByWord = false;
-
-    for (const line of lyrics) {
-      // 检查是否有逐字歌词
-      const hasWords = line.words && line.words.length > 0;
-      if (hasWords) {
-        hasWordByWord = true;
-      }
-
-      lrcArray.push({
-        text: line.fullText,
-        trText: '', // 翻译文本稍后处理
-        words: hasWords
-          ? line.words.map((word) => ({
-              ...word
-            }))
-          : undefined,
-        hasWordByWord: hasWords,
-        startTime: line.startTime,
-        duration: line.duration
-      });
-
-      // yrcParser 的 startTime 是毫秒；lrcTimeArray 全链路（nowTime 对比、
-      // setAudioTime seek）以秒为单位，必须换算，否则点击歌词会 seek 到
-      // 远超时长的位置被钳到末尾、直接触发切歌
-      lrcTimeArray.push(line.startTime / 1000);
-    }
-    return { lrcArray, lrcTimeArray, hasWordByWord };
-  } catch (error) {
-    console.error('解析歌词时发生错误:', error);
-    return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-  }
-};
+): Promise<{ lrcArray: ILyricText[]; lrcTimeArray: number[]; hasWordByWord: boolean }> =>
+  parsePlayerLyrics(lyricsStr);
 
 let lyricGeneration = 0;
 
@@ -345,7 +297,7 @@ const setupAudioListeners = () => {
               JSON.stringify({
                 type: 'update',
                 nowIndex: nowIndex.value,
-                nowTime: nowTime.value,
+                nowTime: nowTime.value + correctionTime.value,
                 isPlay: getPlayerStore().play
               })
             );
@@ -567,75 +519,39 @@ export const adjustCorrectionTime = (delta: number) => {
 };
 
 // 获取当前播放歌词
-export const isCurrentLrc = (index: number, time: number): boolean => {
-  const currentTime = lrcTimeArray.value[index];
-
-  // 如果是最后一句歌词，只需要判断时间是否大于等于当前句的开始时间
-  if (index === lrcTimeArray.value.length - 1) {
-    const correctedTime = time + correctionTime.value;
-    return correctedTime >= currentTime;
-  }
-
-  // 非最后一句歌词，需要判断时间在当前句和下一句之间
-  const nextTime = lrcTimeArray.value[index + 1];
-  const correctedTime = time + correctionTime.value;
-  return correctedTime >= currentTime && correctedTime < nextTime;
-};
+export const isCurrentLrc = (index: number, time: number): boolean =>
+  findCurrentLyricIndex(lrcTimeArray.value, time + correctionTime.value, lrcArray.value) === index;
 
 // 获取当前播放歌词INDEX
-export const getLrcIndex = (time: number): number => {
-  const correctedTime = time + correctionTime.value;
-
-  // 如果歌词数组为空，返回当前索引
-  if (lrcTimeArray.value.length === 0) {
-    return 0;
-  }
-
-  // 处理最后一句歌词的情况
-  const lastIndex = lrcTimeArray.value.length - 1;
-  if (correctedTime >= lrcTimeArray.value[lastIndex]) {
-    return lastIndex;
-  }
-
-  // 查找当前时间对应的歌词索引
-  for (let i = 0; i < lrcTimeArray.value.length - 1; i++) {
-    const currentTime = lrcTimeArray.value[i];
-    const nextTime = lrcTimeArray.value[i + 1];
-
-    if (correctedTime >= currentTime && correctedTime < nextTime) {
-      return i;
-    }
-  }
-
-  return 0;
-};
+export const getLrcIndex = (time: number): number =>
+  findCurrentLyricIndex(lrcTimeArray.value, time + correctionTime.value, lrcArray.value);
 
 // 获取当前播放歌词进度
 const currentLrcTiming = computed(() => {
-  const start = lrcTimeArray.value[nowIndex.value] || 0;
-  const end = lrcTimeArray.value[nowIndex.value + 1] || start + 1;
+  const start = lrcTimeArray.value[nowIndex.value] ?? 0;
+  const duration = lrcArray.value[nowIndex.value]?.duration;
+  const end = duration
+    ? start + duration / 1000
+    : (lrcTimeArray.value[nowIndex.value + 1] ?? allTime.value);
   return { start, end };
 });
 
 // 获取歌词样式
 export const getLrcStyle = (index: number) => {
+  if (index !== getLrcIndex(nowTime.value)) return {};
   const currentTime = nowTime.value + correctionTime.value;
   const start = lrcTimeArray.value[index];
-  const end = lrcTimeArray.value[index + 1] ?? start + 1;
-
-  if (currentTime >= start && currentTime < end) {
-    // 当前句，显示进度
-    const progress = ((currentTime - start) / (end - start)) * 100;
-    return {
-      backgroundImage: `linear-gradient(to right, #ffffff ${progress}%, #ffffff8a ${progress}%)`,
-      backgroundClip: 'text',
-      WebkitBackgroundClip: 'text',
-      color: 'transparent',
-      transition: 'background-image 0.1s linear'
-    };
-  }
-  // 其它句
-  return {};
+  const duration = lrcArray.value[index]?.duration;
+  const end = duration ? start + duration / 1000 : (lrcTimeArray.value[index + 1] ?? allTime.value);
+  if (start < 0 || end <= start || currentTime < start) return {};
+  const progress = Math.min(100, ((currentTime - start) / (end - start)) * 100);
+  return {
+    backgroundImage: `linear-gradient(to right, #ffffff ${progress}%, #ffffff8a ${progress}%)`,
+    backgroundClip: 'text',
+    WebkitBackgroundClip: 'text',
+    color: 'transparent',
+    transition: 'background-image 0.1s linear'
+  };
 };
 
 // 播放进度
@@ -653,7 +569,7 @@ export const setAudioTime = (index: number): void => {
   const time = lrcTimeArray.value[index];
   if (!Number.isFinite(time)) return;
   audioService.seek(time - correctionTime.value);
-  void play();
+  if (!getPlayerStore().userPlayIntent) void play();
 };
 
 // 获取当前播放的歌词
@@ -700,7 +616,7 @@ export const sendLyricToWin = () => {
       const updateData = {
         type: 'full',
         nowIndex,
-        nowTime: nowTime.value,
+        nowTime: nowTime.value + correctionTime.value,
         startCurrentTime: lrcTimeArray.value[nowIndex] || 0,
         nextTime: lrcTimeArray.value[nowIndex + 1] || 0,
         isPlay: getPlayerStore().play,
@@ -719,7 +635,7 @@ export const sendLyricToWin = () => {
       const emptyLyricData = {
         type: 'empty',
         nowIndex: 0,
-        nowTime: nowTime.value,
+        nowTime: nowTime.value + correctionTime.value,
         startCurrentTime: 0,
         nextTime: 0,
         isPlay: getPlayerStore().play,
@@ -777,7 +693,7 @@ const startLyricSync = () => {
         const updateData = {
           type: 'update',
           nowIndex: getLrcIndex(nowTime.value),
-          nowTime: nowTime.value,
+          nowTime: nowTime.value + correctionTime.value,
           isPlay: getPlayerStore().play
         };
         window.api.sendLyric(JSON.stringify(updateData));
@@ -813,7 +729,7 @@ export const openLyric = async () => {
       const emptyLyricData = {
         type: 'empty',
         nowIndex: 0,
-        nowTime: nowTime.value,
+        nowTime: nowTime.value + correctionTime.value,
         startCurrentTime: 0,
         nextTime: 0,
         isPlay: getPlayerStore().play,

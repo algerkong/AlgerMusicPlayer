@@ -1,10 +1,24 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, nextTick, reactive } from 'vue';
 
-import { initMusicHook, lrcArray, lyricLoading, type MusicHookPlayer } from '@/hooks/MusicHook';
+import {
+  correctionTime,
+  getLrcIndex,
+  getLrcStyle,
+  initMusicHook,
+  isCurrentLrc,
+  isLyricWindowOpen,
+  lrcArray,
+  lrcTimeArray,
+  lyricLoading,
+  type MusicHookPlayer,
+  nowTime,
+  sendLyricToWin
+} from '@/hooks/MusicHook';
 import type { ILyric, ILyricText, SongResult } from '@/types/music';
 
 const mocks = vi.hoisted(() => {
+  const sendLyric = vi.fn();
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
   vi.stubGlobal('document', {
     createElement: vi.fn(() => ({})),
@@ -16,9 +30,13 @@ const mocks = vi.hoisted(() => {
     removeEventListener: vi.fn(),
     // Resolve timer functions at call time so each case can install its own fake clock.
     setInterval: (callback: () => void, delay?: number) => globalThis.setInterval(callback, delay),
-    clearInterval: (handle: number | NodeJS.Timeout) => globalThis.clearInterval(handle)
+    clearInterval: (handle: number | NodeJS.Timeout) => globalThis.clearInterval(handle),
+    api: { sendLyric },
+    electron: { ipcRenderer: { sendSync: () => 'darwin' } }
   });
   return {
+    isElectron: false,
+    sendLyric,
     loadLrc: vi.fn<(id: string | number, url?: string) => Promise<ILyric>>(),
     translateLyrics: vi.fn<(lines: ILyricText[]) => Promise<ILyricText[]>>()
   };
@@ -29,7 +47,11 @@ vi.mock('@/services/audioService', () => ({
 }));
 vi.mock('@/hooks/usePlayerHooks', () => ({ loadLrc: mocks.loadLrc }));
 vi.mock('@/services/lyricTranslation', () => ({ translateLyrics: mocks.translateLyrics }));
-vi.mock('@/utils', () => ({ isElectron: false }));
+vi.mock('@/utils', () => ({
+  get isElectron() {
+    return mocks.isElectron;
+  }
+}));
 vi.mock('@/utils/linearColor', () => ({
   getTextColors: () => ({ primary: '#fff', active: '#fff', theme: '#fff' })
 }));
@@ -45,20 +67,21 @@ type LyricState = {
   playMusic: Pick<SongResult, 'id' | 'name' | 'picUrl' | 'ar' | 'dt' | 'playMusicUrl' | 'lyric'>;
 };
 
-const createState = (id: number, prepared?: ILyric): LyricState => reactive({
-  play: false,
-  isPlay: false,
-  userPlayIntent: false,
-  playMusic: {
-    id,
-    name: String(id),
-    picUrl: '',
-    ar: [],
-    dt: 180000,
-    playMusicUrl: `https://example.com/${id}.mp3`,
-    lyric: prepared
-  }
-});
+const createState = (id: number, prepared?: ILyric): LyricState =>
+  reactive({
+    play: false,
+    isPlay: false,
+    userPlayIntent: false,
+    playMusic: {
+      id,
+      name: String(id),
+      picUrl: '',
+      ar: [],
+      dt: 180000,
+      playMusicUrl: `https://example.com/${id}.mp3`,
+      lyric: prepared
+    }
+  });
 let scope: EffectScope;
 
 const initialize = (state: LyricState): void => {
@@ -76,6 +99,9 @@ beforeEach(() => {
 
 afterEach(() => {
   scope.stop();
+  mocks.isElectron = false;
+  isLyricWindowOpen.value = false;
+  correctionTime.value = 0;
   vi.clearAllTimers();
   vi.useRealTimers();
 });
@@ -135,4 +161,44 @@ describe('lyric hydration during track changes', () => {
     expect(lrcArray.value[0].text).toBe('New translation');
     expect(lyricLoading.value).toBe(false);
   });
+  it('hydrates raw lyrics onto the same seconds timeline and leaves silent intervals inactive', async () => {
+    const state = createState(5401);
+    state.playMusic.lyric = '[00:01]One\n[00:03]\n[00:05]Five' as unknown as ILyric;
+    initialize(state);
+    await nextTick();
+    expect(lrcArray.value.map((line) => [line.text, line.startTime])).toEqual([
+      ['One', 1000],
+      ['Five', 5000]
+    ]);
+    expect(lrcTimeArray.value).toEqual([1, 5]);
+    expect(getLrcIndex(0)).toBe(-1);
+    expect(isCurrentLrc(0, 0)).toBe(false);
+    nowTime.value = 2;
+    expect(getLrcStyle(0).backgroundImage).toContain('50%');
+    nowTime.value = 4;
+    expect(getLrcIndex(4)).toBe(-1);
+    expect(getLrcStyle(0)).toEqual({});
+    expect(getLrcIndex(5)).toBe(1);
+  });
+  it.each([
+    [2.8, 0.5, 3.3, 1],
+    [1.2, -0.5, 0.7, -1]
+  ])(
+    'sends corrected seconds across a lyric boundary (%s, %s)',
+    async (time, correction, corrected, index) => {
+      const state = createState(5501);
+      state.playMusic.lyric = '[00:01]One\n[00:03]Three' as unknown as ILyric;
+      initialize(state);
+      await nextTick();
+      correctionTime.value = correction;
+      nowTime.value = time;
+      mocks.isElectron = true;
+      isLyricWindowOpen.value = true;
+      sendLyricToWin();
+      const payload = JSON.parse(mocks.sendLyric.mock.calls.at(-1)![0]);
+      expect(payload.nowTime).toBeCloseTo(corrected);
+      expect(payload.lrcTimeArray).toEqual([1, 3]);
+      expect(payload.nowIndex).toBe(index);
+    }
+  );
 });

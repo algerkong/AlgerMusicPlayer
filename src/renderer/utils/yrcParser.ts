@@ -63,14 +63,14 @@ export class LyricParseError extends Error {
  * 解析结果类型
  */
 export type ParseResult<T> =
-  | { success: true; data: T }
-  | { success: false; error: LyricParseError };
+  { success: true; data: T } | { success: false; error: LyricParseError };
 
-// 预编译正则表达式以提高性能
-const METADATA_PATTERN = /^\{("t":|"c":)/; // 匹配 {"t": 或 {"c":
-const LINE_TIME_PATTERN = /^\[(\d+),(\d+)\](.+)$/; // 逐字歌词格式: [92260,4740]...
-const LRC_TIME_PATTERN = /^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$/; // 标准LRC格式: [00:25.47]...
-const WORD_PATTERN = /\((\d+),(\d+),\d+\)([^(]*?)(?=\(|$)/g;
+// Numeric timing tokens are delimiters; ordinary parentheses/brackets remain lyric text.
+const LINE_TIME_PATTERN = /^\[(\d+),(\d+)\](.*)$/;
+const PREFIX_WORD_PATTERN = /\((\d+),(\d+),\d+\)|<(\d+),(\d+),\d+>/g;
+const SUFFIX_WORD_PATTERN = /\((\d+),(\d+)\)/g;
+const CLOCK_WORD_PATTERN = /<([^>\r\n]+)>|\[([^\]\r\n]+)\]/g;
+const CLOCK_PATTERN = /^(?:(\d+):)?(\d{1,3}):(\d{1,2})(?:[.,](\d{1,6}))?$/;
 
 /**
  * 时间格式化函数
@@ -140,237 +140,157 @@ const parseMetadata = (line: string): ParseResult<MetaData> => {
   }
 };
 
-/**
- * 解析标准LRC格式的歌词行
- * @param line 歌词行字符串
- * @returns 解析结果
- */
-const parseLrcLine = (line: string): ParseResult<LyricLine> => {
-  const lrcMatch = line.match(LRC_TIME_PATTERN);
-  if (!lrcMatch) {
-    return {
-      success: false,
-      error: new LyricParseError('LRC歌词行格式无效：无法匹配时间信息', line)
-    };
-  }
-
-  const minutes = parseInt(lrcMatch[1], 10);
-  const seconds = parseInt(lrcMatch[2], 10);
-  const milliseconds = parseInt(lrcMatch[3].padEnd(3, '0'), 10); // 处理2位或3位毫秒
-  const text = lrcMatch[4].trim();
-
-  // 验证时间值
-  if (
-    isNaN(minutes) ||
-    isNaN(seconds) ||
-    isNaN(milliseconds) ||
-    minutes < 0 ||
-    seconds < 0 ||
-    milliseconds < 0 ||
-    seconds >= 60
-  ) {
-    return {
-      success: false,
-      error: new LyricParseError('LRC歌词行格式无效：时间值无效', line)
-    };
-  }
-
-  const startTime = minutes * 60000 + seconds * 1000 + milliseconds;
-
-  return {
-    success: true,
-    data: {
-      startTime,
-      duration: 0, // LRC格式没有持续时间信息
-      fullText: text,
-      words: [] // LRC格式没有逐字信息
-    }
-  };
+type ParsedLine = {
+  startTime: number;
+  duration: number;
+  fullText: string;
+  words: WordData[];
 };
 
-/**
- * 解析逐字歌词行
- * @param line 歌词行字符串
- * @returns 解析结果
- */
-const parseWordByWordLine = (line: string): ParseResult<LyricLine> => {
-  // 使用预编译的正则表达式
-  const lineTimeMatch = line.match(LINE_TIME_PATTERN);
-  if (!lineTimeMatch) {
-    return {
-      success: false,
-      error: new LyricParseError('逐字歌词行格式无效：无法匹配时间信息', line)
-    };
-  }
+// Three integer colon fields mean hours:minutes:seconds, not legacy mm:ss:ff.
+const parseClock = (value: string): number | null => {
+  const match = CLOCK_PATTERN.exec(value);
+  if (!match) return null;
+  const hours = Number(match[1] || 0);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  if (seconds >= 60 || (match[1] !== undefined && minutes >= 60)) return null;
+  const fraction = Number((match[4] || '').padEnd(3, '0').slice(0, 3));
+  const time = ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction;
+  return Number.isSafeInteger(time) ? time : null;
+};
 
-  const startTime = parseInt(lineTimeMatch[1], 10);
-  const duration = parseInt(lineTimeMatch[2], 10);
-  const content = lineTimeMatch[3];
-
-  // 验证时间值
-  if (isNaN(startTime) || isNaN(duration) || startTime < 0 || duration < 0) {
-    return {
-      success: false,
-      error: new LyricParseError('逐字歌词行格式无效：时间值无效', line)
-    };
+const appendWord = (words: WordData[], text: string, startTime: number, duration: number): void => {
+  const trimmed = text.trim();
+  if (words.length && !words[words.length - 1].space && /^\s/.test(text)) {
+    const previous = words[words.length - 1];
+    words[words.length - 1] = { ...previous, space: true };
   }
-  // 重置正则表达式状态
-  WORD_PATTERN.lastIndex = 0;
+  if (trimmed) {
+    words.push({ text: trimmed, startTime, duration, space: /\s$/.test(text) });
+  }
+};
+
+const parseWordLine = (startTime: number, duration: number, content: string): ParsedLine => {
+  const words: WordData[] = [];
+  const parts: string[] = [];
+  PREFIX_WORD_PATTERN.lastIndex = 0;
+  let token = PREFIX_WORD_PATTERN.exec(content);
+  if (token) {
+    const prefix = content.slice(0, token.index);
+    parts.push(prefix);
+    appendWord(words, prefix, startTime, 0);
+    while (token) {
+      const next = PREFIX_WORD_PATTERN.exec(content);
+      const text = content.slice(token.index + token[0].length, next?.index ?? content.length);
+      const wordStart = token[1] !== undefined ? Number(token[1]) : startTime + Number(token[3]);
+      const wordDuration = Number(token[2] ?? token[4]);
+      parts.push(text);
+      appendWord(words, text, wordStart, wordDuration);
+      token = next;
+    }
+  } else {
+    // QRC attaches absolute-ms timing tuples after, rather than before, each text span.
+    SUFFIX_WORD_PATTERN.lastIndex = 0;
+    let position = 0;
+    while ((token = SUFFIX_WORD_PATTERN.exec(content)) !== null) {
+      const text = content.slice(position, token.index);
+      parts.push(text);
+      appendWord(words, text, Number(token[1]), Number(token[2]));
+      position = token.index + token[0].length;
+    }
+    const tail = content.slice(position);
+    parts.push(tail);
+    if (words.length && tail.trim()) appendWord(words, tail, startTime + duration, 0);
+  }
+  return { startTime, duration, fullText: parts.join('').trim(), words };
+};
+
+const parseClockLine = (startTime: number, content: string): ParsedLine => {
+  const tokens: Array<{ startTime: number; index: number; end: number }> = [];
+  CLOCK_WORD_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CLOCK_WORD_PATTERN.exec(content)) !== null) {
+    const time = parseClock(match[1] ?? match[2]);
+    if (time !== null)
+      tokens.push({ startTime: time, index: match.index, end: CLOCK_WORD_PATTERN.lastIndex });
+  }
+  if (!tokens.length) return { startTime, duration: 0, fullText: content.trim(), words: [] };
 
   const words: WordData[] = [];
-  let match: RegExpExecArray | null;
+  const parts: string[] = [];
+  const prefix = content.slice(0, tokens[0].index);
+  parts.push(prefix);
+  appendWord(words, prefix, startTime, Math.max(0, tokens[0].startTime - startTime));
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    const next = tokens[index + 1];
+    const text = content.slice(token.end, next?.index ?? content.length);
+    parts.push(text);
+    appendWord(
+      words,
+      text,
+      token.startTime,
+      next ? Math.max(0, next.startTime - token.startTime) : 0
+    );
+  }
+  const last = tokens[tokens.length - 1];
+  const duration = content.slice(last.end).trim() ? 0 : Math.max(0, last.startTime - startTime);
+  return { startTime, duration, fullText: parts.join('').trim(), words };
+};
 
-  // 第一遍：提取所有单词的原始文本（包含空格），构建完整文本
-  const rawTextParts: string[] = [];
-  const tempWords: Array<{ startTime: number; duration: number; text: string }> = [];
-
-  while ((match = WORD_PATTERN.exec(content)) !== null) {
-    const wordStartTime = parseInt(match[1], 10);
-    const wordDuration = parseInt(match[2], 10);
-    const rawWordText = match[3]; // 保留原始文本（可能包含空格）
-    const wordText = rawWordText.trim(); // 去除首尾空格的文本
-
-    // 验证单词数据
-    if (isNaN(wordStartTime) || isNaN(wordDuration)) {
-      continue; // 跳过无效的单词数据
-    }
-
-    if (wordText) {
-      tempWords.push({
-        text: wordText,
-        startTime: wordStartTime,
-        duration: wordDuration
+const finishLyrics = (lines: ParsedLine[], boundaries: number[], offset: number): LyricLine[] => {
+  const timed = lines.some((line) => line.startTime >= 0) || boundaries.length > 0;
+  const lyrics =
+    timed && lines.some((line) => line.startTime < 0)
+      ? lines.filter((line) => line.startTime >= 0)
+      : lines;
+  const shift = (time: number): number => Math.max(0, time - offset);
+  if (offset) {
+    for (const line of lyrics) {
+      if (line.startTime < 0) continue;
+      const oldStart = line.startTime;
+      line.startTime = shift(oldStart);
+      if (line.duration > 0)
+        line.duration = Math.max(0, shift(oldStart + line.duration) - line.startTime);
+      line.words = line.words.map((word) => {
+        const startTime = shift(word.startTime);
+        return {
+          ...word,
+          startTime,
+          duration: Math.max(0, shift(word.startTime + word.duration) - startTime)
+        };
       });
-      rawTextParts.push(rawWordText); // 保留原始格式用于分析空格
     }
   }
-
-  // 构建完整的文本（保留原始空格）
-  const fullText = rawTextParts.join('').trim();
-
-  // 第二遍：检查每个单词在完整文本中是否后面有空格
-  let currentPos = 0;
-  for (const word of tempWords) {
-    // 在完整文本中查找当前单词的位置
-    const wordIndex = fullText.indexOf(word.text, currentPos);
-    if (wordIndex === -1) {
-      // 如果找不到，直接添加不带空格标记的单词
-      words.push(word);
-      continue;
+  lyrics.sort((a, b) => a.startTime - b.startTime);
+  const eventTimes = new Set<number>();
+  for (const line of lyrics) if (line.startTime >= 0) eventTimes.add(line.startTime);
+  for (const time of boundaries) eventTimes.add(shift(time));
+  const events = [...eventTimes].sort((a, b) => a - b);
+  let eventIndex = 0;
+  for (const line of lyrics) {
+    if (line.startTime < 0) continue;
+    while (eventIndex < events.length && events[eventIndex] <= line.startTime) eventIndex++;
+    // Zero means the last untimed-end LRC line can remain visible, not an invented 3-second end.
+    if (!line.duration && eventIndex < events.length)
+      line.duration = events[eventIndex] - line.startTime;
+    if (line.duration > 0 && line.words.some((word) => !word.duration)) {
+      line.words = line.words.map((word, index) =>
+        word.duration
+          ? word
+          : {
+              ...word,
+              duration: Math.max(
+                0,
+                (line.words[index + 1]?.startTime ?? line.startTime + line.duration) -
+                  word.startTime
+              )
+            }
+      );
     }
-
-    // 计算单词结束位置
-    const wordEndPos = wordIndex + word.text.length;
-    // 检查单词后面是否有空格
-    const hasSpace = wordEndPos < fullText.length && fullText[wordEndPos] === ' ';
-    words.push({
-      ...word,
-      space: hasSpace
-    });
-
-    // 更新搜索位置
-    currentPos = wordEndPos;
   }
-
-  return {
-    success: true,
-    data: {
-      startTime,
-      duration,
-      fullText,
-      words
-    }
-  };
-};
-
-/**
- * 解析歌词行（自动检测格式）
- * @param line 歌词行字符串
- * @returns 解析结果
- */
-const parseLyricLine = (line: string): ParseResult<LyricLine> => {
-  // 首先尝试解析逐字歌词格式
-  if (LINE_TIME_PATTERN.test(line)) {
-    return parseWordByWordLine(line);
-  }
-
-  // 然后尝试解析标准LRC格式
-  if (LRC_TIME_PATTERN.test(line)) {
-    return parseLrcLine(line);
-  }
-
-  return {
-    success: false,
-    error: new LyricParseError('歌词行格式无效：不匹配任何已知格式', line)
-  };
-};
-
-/**
- * 计算LRC格式歌词的持续时间
- * @param lyrics 歌词行数组
- * @returns 更新持续时间后的歌词行数组
- */
-const calculateLrcDurations = (lyrics: LyricLine[]): LyricLine[] => {
-  if (lyrics.length === 0) return lyrics;
-
-  const updatedLyrics: LyricLine[] = [];
-
-  for (let i = 0; i < lyrics.length; i++) {
-    const currentLine = lyrics[i];
-
-    // 如果已经有持续时间（逐字歌词），直接使用
-    if (currentLine.duration > 0) {
-      updatedLyrics.push(currentLine);
-      continue;
-    }
-
-    // 计算LRC格式的持续时间
-    let duration = 0;
-    if (i < lyrics.length - 1) {
-      // 使用下一行的开始时间减去当前行的开始时间
-      duration = lyrics[i + 1].startTime - currentLine.startTime;
-    } else {
-      // 最后一行，使用默认持续时间（3秒）
-      duration = 3000;
-    }
-
-    // 确保持续时间不为负数
-    duration = Math.max(duration, 0);
-
-    updatedLyrics.push({
-      ...currentLine,
-      duration
-    });
-  }
-
-  return updatedLyrics;
-};
-
-/**
- * 解析不带时间戳的纯文本歌词行
- * @param line 纯文本歌词行
- * @returns 解析结果
- */
-const parsePlainTextLine = (line: string): ParseResult<LyricLine> => {
-  // 清理行首尾的 \r 等特殊字符
-  const text = line.replace(/\r/g, '').trim();
-
-  if (!text) {
-    return {
-      success: false,
-      error: new LyricParseError('纯文本歌词行为空', line)
-    };
-  }
-
-  return {
-    success: true,
-    data: {
-      startTime: -1, // -1 表示没有时间信息
-      duration: 0,
-      fullText: text,
-      words: []
-    }
-  };
+  return lyrics;
 };
 
 /**
@@ -380,84 +300,92 @@ const parsePlainTextLine = (line: string): ParseResult<LyricLine> => {
  */
 export const parseLyrics = (lyricsStr: string): ParseResult<ParsedLyrics> => {
   if (typeof lyricsStr !== 'string') {
-    return {
-      success: false,
-      error: new LyricParseError('输入参数必须是字符串')
-    };
+    return { success: false, error: new LyricParseError('输入参数必须是字符串') };
   }
+  const metadata: MetaData[] = [];
+  const lyrics: ParsedLine[] = [];
+  const boundaries: number[] = [];
+  let offset = 0;
+  let firstError: LyricParseError | undefined;
+  for (const sourceLine of lyricsStr.split(/\r\n|\n|\r/)) {
+    let line = sourceLine.trim();
+    if (!line) continue;
+    if (/^\{\s*"/.test(line)) {
+      const result = parseMetadata(line);
+      if (result.success) metadata.push(result.data);
+      else firstError ??= result.error;
+      continue;
+    }
+    const wordHeader = LINE_TIME_PATTERN.exec(line);
+    if (wordHeader) {
+      const startTime = Number(wordHeader[1]);
+      const duration = Number(wordHeader[2]);
+      if (!Number.isSafeInteger(startTime) || !Number.isSafeInteger(duration)) {
+        firstError ??= new LyricParseError('逐字歌词时间值无效', line);
+        continue;
+      }
+      const parsed = parseWordLine(startTime, duration, wordHeader[3]);
+      if (parsed.fullText) lyrics.push(parsed);
+      else boundaries.push(startTime);
+      continue;
+    }
 
-  try {
-    const lines = lyricsStr.trim().split('\n');
-    const metadata: MetaData[] = [];
-    const lyrics: LyricLine[] = [];
-    const errors: LyricParseError[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const trimmedLine = lines[i].trim();
-      if (!trimmedLine) continue;
-
-      // 使用预编译正则表达式进行快速检测
-      if (METADATA_PATTERN.test(trimmedLine)) {
-        const result = parseMetadata(trimmedLine);
-        if (result.success) {
-          metadata.push(result.data);
-        } else {
-          errors.push(result.error);
-        }
-      } else if (trimmedLine.startsWith('[')) {
-        const result = parseLyricLine(trimmedLine);
-        if (result.success) {
-          lyrics.push(result.data);
-        } else {
-          errors.push(result.error);
-        }
+    const times: number[] = [];
+    let invalidTime = false;
+    while (line.startsWith('[')) {
+      const tag = /^\[([^\]]*)\]/.exec(line);
+      if (!tag) break;
+      const time = parseClock(tag[1]);
+      if (time !== null) {
+        times.push(time);
       } else {
-        // 尝试解析为纯文本歌词行（不带时间戳）
-        const result = parsePlainTextLine(trimmedLine);
-        if (result.success) {
-          lyrics.push(result.data);
+        const meta = /^([a-z][\w-]*):(.*)$/i.exec(tag[1]);
+        if (meta && !times.length) {
+          metadata.push({ content: tag[0] });
+          if (meta[1].toLowerCase() === 'offset' && /^[+-]?\d+$/.test(meta[2].trim())) {
+            const value = Number(meta[2]);
+            if (Number.isSafeInteger(value)) offset = value;
+          }
         } else {
-          errors.push(result.error);
+          invalidTime = /^\d[^\]]*[:,]/.test(tag[1]);
+          break;
         }
       }
+      line = line.slice(tag[0].length).trimStart();
     }
-
-    // 如果有太多错误，可能整个文件格式有问题
-    if (errors.length > 0 && errors.length > lines.length * 0.5) {
-      return {
-        success: false,
-        error: new LyricParseError(
-          `解析失败：错误行数过多 (${errors.length}/${lines.length})，可能文件格式不正确 ${JSON.stringify(errors)}`
-        )
-      };
+    if (invalidTime) {
+      firstError ??= new LyricParseError('LRC歌词时间值无效', sourceLine);
+      continue;
     }
-
-    // 按时间排序歌词行（将没有时间信息的行放在最前面）
-    lyrics.sort((a, b) => {
-      if (a.startTime === -1 && b.startTime === -1) return 0;
-      if (a.startTime === -1) return -1;
-      if (b.startTime === -1) return 1;
-      return a.startTime - b.startTime;
-    });
-
-    // 计算LRC格式的持续时间
-    const finalLyrics = calculateLrcDurations(lyrics);
-
-    return {
-      success: true,
-      data: {
-        metadata,
-        lyrics: finalLyrics
+    if (times.length) {
+      if (!line.trim()) {
+        boundaries.push(...times);
+        continue;
       }
-    };
-  } catch (error) {
-    return {
-      success: false,
-      error: new LyricParseError(
-        `解析过程中发生错误: ${error instanceof Error ? error.message : '未知错误'}`
-      )
-    };
+      const parsed = parseClockLine(times[0], line);
+      for (let index = 0; index < times.length; index++) {
+        const time = times[index];
+        const delta = time - parsed.startTime;
+        lyrics.push(
+          index
+            ? {
+                ...parsed,
+                startTime: time,
+                words: delta
+                  ? parsed.words.map((word) => ({ ...word, startTime: word.startTime + delta }))
+                  : parsed.words
+              }
+            : parsed
+        );
+      }
+    } else if (line.trim()) {
+      lyrics.push({ startTime: -1, duration: 0, fullText: line.trim(), words: [] });
+    }
   }
+  if (!lyrics.length && !metadata.length && !boundaries.length && firstError) {
+    return { success: false, error: firstError };
+  }
+  return { success: true, data: { metadata, lyrics: finishLyrics(lyrics, boundaries, offset) } };
 };
 
 /**

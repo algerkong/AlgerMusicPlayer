@@ -527,7 +527,7 @@ const wrapperStyle = computed(() => {
 
   // 加上当前行的一半高度，使其居中
   const currentLineHeight =
-    currentIndex.value < staticData.value.lrcArray.length
+    currentIndex.value >= 0 && currentIndex.value < staticData.value.lrcArray.length
       ? getLineHeight(staticData.value.lrcArray[currentIndex.value])
       : lineHeight.value;
   accumulatedHeight += currentLineHeight;
@@ -628,20 +628,15 @@ onMounted(() => {
 // 实际播放时间
 const actualTime = ref(0);
 
-// 计算当前行的进度（从本地 lrcTimeArray 取时间，避免依赖 IPC 传入的 startCurrentTime/nextTime）
-// 注意：lrcTimeArray 单位为毫秒（来自 yrcParser），actualTime 单位为秒，需要 * 1000 对齐
+// Player IPC uses seconds; word timestamps and line durations remain milliseconds.
 const currentProgress = computed(() => {
   const times = staticData.value.lrcTimeArray;
-  const idx = currentIndex.value;
-  const startTimeMs = times[idx];
-  const endTimeMs = times[idx + 1];
-  // 使用严格判断，避免 startTimeMs=0 时被误判为无效
-  if (startTimeMs === undefined || endTimeMs === undefined || endTimeMs <= startTimeMs) return 0;
-
-  const currentTimeMs = actualTime.value * 1000; // seconds → ms，与 lrcTimeArray 单位对齐
-  const elapsed = currentTimeMs - startTimeMs;
-  const duration = endTimeMs - startTimeMs;
-  return Math.min(Math.max(elapsed / duration, 0), 1);
+  const index = currentIndex.value;
+  const start = times[index];
+  const duration = staticData.value.lrcArray[index]?.duration;
+  const end = duration ? start + duration / 1000 : (times[index + 1] ?? staticData.value.allTime);
+  if (start === undefined || start < 0 || end <= start) return 0;
+  return Math.min(Math.max((actualTime.value - start) / (end - start), 0), 1);
 });
 
 // 获取歌词样式
@@ -718,9 +713,6 @@ const getWordStyle = (
   }
 };
 
-// 时间偏移量（毫秒）
-const TIME_OFFSET = 400;
-
 // 更新动画
 const updateProgress = () => {
   if (!dynamicData.value.isPlay) {
@@ -731,9 +723,9 @@ const updateProgress = () => {
     return;
   }
 
-  // 计算实际时间，添加偏移量
+  // Only interpolate elapsed playback time; do not impose a fixed lyric advance.
   const timeDiff = (performance.now() - lastUpdateTime.value) / 1000;
-  actualTime.value = dynamicData.value.nowTime + timeDiff + TIME_OFFSET / 1000;
+  actualTime.value = dynamicData.value.nowTime + timeDiff;
 
   // 继续动画
   animationFrameId.value = requestAnimationFrame(updateProgress);
@@ -748,8 +740,8 @@ watch(
     // 更新最后更新时间
     lastUpdateTime.value = performance.now();
 
-    // 更新实际时间，包含偏移量
-    actualTime.value = newData.nowTime + TIME_OFFSET / 1000;
+    // Main window payloads already include the user's lyric-time correction.
+    actualTime.value = newData.nowTime;
 
     // 如果正在播放且没有动画，启动动画
     if (newData.isPlay && !animationFrameId.value) {
@@ -797,7 +789,7 @@ const handleDataUpdate = (parsedData: {
     // 增量更新，只更新动态数据
     dynamicData.value = {
       ...dynamicData.value,
-      nowTime: parsedData.nowTime || dynamicData.value.nowTime,
+      nowTime: parsedData.nowTime ?? dynamicData.value.nowTime,
       isPlay: typeof parsedData.isPlay === 'boolean' ? parsedData.isPlay : dynamicData.value.isPlay
     };
 

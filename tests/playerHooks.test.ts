@@ -111,4 +111,93 @@ describe('preloaded lyrics', () => {
     expect(first.lrcArray[0].text).toBe('First file');
     expect(second.lrcArray[0].text).toBe('Second file');
   });
+  it('aligns equal-count translations by timestamp instead of array position', async () => {
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        lrc: { lyric: '[00:01]One\n[00:03]Three' },
+        tlyric: { lyric: '[00:03]译三\n[00:05]译五' }
+      }
+    });
+    const result = await loadLrc(6101);
+    expect(result.lrcArray.map((line) => [line.text, line.trText])).toEqual([
+      ['One', ''],
+      ['Three', '译三']
+    ]);
+    expect(result.lrcTimeArray).toEqual([1, 3]);
+  });
+
+  it('consumes a nearby translation only once and reserves exact matches first', async () => {
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        lrc: { lyric: '[00:01]One\n[00:01.1]Two' },
+        tlyric: { lyric: '[00:01.05]译文' }
+      }
+    });
+    expect((await loadLrc(6102)).lrcArray.map((line) => line.trText)).toEqual(['译文', '']);
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        lrc: { lyric: '[00:01]One\n[00:01.1]Two' },
+        tlyric: { lyric: '[00:01.1]第二行译文' }
+      }
+    });
+    expect((await loadLrc(6103)).lrcArray.map((line) => line.trText)).toEqual(['', '第二行译文']);
+  });
+
+  it('does not force a translation onto a different verse outside the timing tolerance', async () => {
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        lrc: { lyric: '[00:01]One\n[00:03]Three' },
+        tlyric: { lyric: '[00:01.8]Wrong one\n[00:03.8]Wrong three' }
+      }
+    });
+    expect((await loadLrc(6104)).lrcArray.map((line) => line.trText)).toEqual(['', '']);
+  });
+
+  it('uses original LRC text as a timing bridge for separately timed YRC translations', async () => {
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        yrc: { lyric: '[5000,500](5000,500,0)Hello\n[8000,500](8000,500,0)Again' },
+        lrc: { lyric: '[00:04.5]Hello\n[00:07.5]Again' },
+        tlyric: { lyric: '[00:04.5]你好\n[00:07.5]再来' }
+      }
+    });
+    const result = await loadLrc(6105);
+    expect(result.lrcTimeArray).toEqual([5, 8]);
+    expect(result.lrcArray.map((line) => line.trText)).toEqual(['你好', '再来']);
+    expect(result.lrcArray[0].words?.[0].startTime).toBe(5000);
+  });
+
+  it('prefers YRC-specific translation clocks and falls back from unusable YRC', async () => {
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        yrc: { lyric: '[5000,500](5000,500,0)Hello' },
+        lrc: { lyric: '[00:04.5]Hello' },
+        tlyric: { lyric: '[00:04.5]普通译文' },
+        ytlyric: { lyric: '[00:05]逐字对应译文' }
+      }
+    });
+    expect((await loadLrc(6106)).lrcArray[0].trText).toBe('逐字对应译文');
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        yrc: { lyric: '[bad]' },
+        lrc: { lyric: '[00:02]Valid line' }
+      }
+    });
+    const fallback = await loadLrc(6107);
+    expect(fallback.lrcArray.map((line) => line.text)).toEqual(['Valid line']);
+    expect(fallback.lrcTimeArray).toEqual([2]);
+    expect(fallback.hasWordByWord).toBe(false);
+  });
+
+  it('retains positional translation only for wholly unsynchronized text', async () => {
+    mocks.getMusicLrc.mockResolvedValueOnce({
+      data: {
+        lrc: { lyric: '原文一\n原文二' },
+        tlyric: { lyric: '译文一\n译文二' }
+      }
+    });
+    const result = await loadLrc(6108);
+    expect(result.lrcArray.map((line) => line.trText)).toEqual(['译文一', '译文二']);
+    expect(result.lrcTimeArray).toEqual([-1, -1]);
+  });
 });

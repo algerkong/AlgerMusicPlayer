@@ -7,6 +7,8 @@ import { useDownloadStore } from '@/store/modules/download';
 import { getSongUrl } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
+import { alignLyricTranslations, parsePlayerLyrics } from '@/utils/lyricUtils';
+import { formatTime } from '@/utils/yrcParser';
 
 import type { DownloadSongInfo } from '../../shared/download';
 
@@ -197,42 +199,20 @@ export const useDownload = () => {
  * Merge original LRC lyrics and translated LRC lyrics into a single LRC string.
  */
 function mergeLrcWithTranslation(originalText: string, translationText: string): string {
-  const originalMap = parseLrcText(originalText);
-  const translationMap = parseLrcText(translationText);
-
+  const { lrcArray } = parsePlayerLyrics(originalText);
+  alignLyricTranslations(lrcArray, parsePlayerLyrics(translationText).lrcArray);
   const mergedLines: string[] = [];
-
-  for (const [timeTag, content] of originalMap.entries()) {
-    mergedLines.push(`${timeTag}${content}`);
-    const translated = translationMap.get(timeTag);
-    if (translated) {
-      mergedLines.push(`${timeTag}${translated}`);
+  lrcArray.forEach((line, index) => {
+    const start = line.startTime ?? -1;
+    const tag = start < 0 ? '' : `[${formatTime(start)}]`;
+    mergedLines.push(`${tag}${line.text}`);
+    if (line.trText) mergedLines.push(`${tag}${line.trText}`);
+    if (start >= 0 && line.duration) {
+      const end = start + line.duration;
+      if (index === lrcArray.length - 1 || end < (lrcArray[index + 1].startTime ?? end)) {
+        mergedLines.push(`[${formatTime(end)}]`);
+      }
     }
-  }
-
-  // Sort by time tag
-  mergedLines.sort((a, b) => {
-    const ta = a.match(/\[\d{2}:\d{2}(\.\d{1,3})?\]/)?.[0] || '';
-    const tb = b.match(/\[\d{2}:\d{2}(\.\d{1,3})?\]/)?.[0] || '';
-    return ta.localeCompare(tb);
   });
-
   return mergedLines.join('\n');
-}
-
-/**
- * Parse LRC text into a Map<timeTag, content>.
- */
-function parseLrcText(text: string): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const line of text.split('\n')) {
-    const tags = line.match(/\[\d{2}:\d{2}(\.\d{1,3})?\]/g);
-    if (!tags) continue;
-    const content = line.replace(/\[\d{2}:\d{2}(\.\d{1,3})?\]/g, '').trim();
-    if (!content) continue;
-    for (const tag of tags) {
-      map.set(tag, content);
-    }
-  }
-  return map;
 }

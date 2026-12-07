@@ -3,8 +3,8 @@
 
 import type { LocalMusicEntry, LocalMusicMeta } from '@/types/localMusic';
 import { SUPPORTED_AUDIO_FORMATS } from '@/types/localMusic';
-import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
-import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
+import type { ILyric, SongResult } from '@/types/music';
+import { parsePlayerLyrics } from '@/utils/lyricUtils';
 
 import { filePathToLocalUrl } from '../../shared/localUrl';
 
@@ -65,45 +65,9 @@ export function buildFallbackMeta(filePath: string): LocalMusicMeta {
  * @returns ILyric 对象，解析失败返回 null
  */
 export function parseLrcToILyric(lrcString: string | null): ILyric | null {
-  if (!lrcString || typeof lrcString !== 'string') {
-    return null;
-  }
-
-  try {
-    const parseResult = parseYrcLyrics(lrcString);
-    if (!parseResult.success) {
-      return null;
-    }
-
-    const { lyrics: parsedLyrics } = parseResult.data;
-    const lrcArray: ILyricText[] = [];
-    const lrcTimeArray: number[] = [];
-    let hasWordByWord = false;
-
-    for (const line of parsedLyrics) {
-      const hasWords = line.words && line.words.length > 0;
-      if (hasWords) hasWordByWord = true;
-
-      lrcArray.push({
-        text: line.fullText,
-        trText: '',
-        words: hasWords ? (line.words as IWordData[]) : undefined,
-        hasWordByWord: hasWords,
-        startTime: line.startTime,
-        duration: line.duration
-      });
-
-      lrcTimeArray.push(line.startTime / 1000);
-    }
-
-    if (lrcArray.length === 0) {
-      return null;
-    }
-
-    return { lrcTimeArray, lrcArray, hasWordByWord };
-  } catch {
-    return null;
-  }
+  if (!lrcString) return null;
+  const lyric = parsePlayerLyrics(lrcString);
+  return lyric.lrcArray.length ? lyric : null;
 }
 
 /**

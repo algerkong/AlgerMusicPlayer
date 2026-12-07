@@ -7,9 +7,9 @@ import { useMusicSourceRegistry } from '@/services/musicSource/registry';
 import { resolveSong } from '@/services/musicSource/resolver';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
 import { useSettingsStore } from '@/store';
-import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
+import type { ILyric, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
-import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
+import { alignLyricTranslations, parsePlayerLyrics } from '@/utils/lyricUtils';
 
 const { message } = createDiscreteApi(['message']);
 
@@ -150,47 +150,11 @@ export const useSongUrl = () => {
  * 使用新的yrcParser解析歌词（独立函数）
  */
 const parseLyrics = (lyricsString: string): { lyrics: ILyricText[]; times: number[] } => {
-  if (!lyricsString || typeof lyricsString !== 'string') {
-    return { lyrics: [], times: [] };
-  }
-
-  try {
-    const parseResult = parseYrcLyrics(lyricsString);
-
-    if (!parseResult.success) {
-      console.error('歌词解析失败:', parseResult.error.message);
-      return { lyrics: [], times: [] };
-    }
-
-    const { lyrics: parsedLyrics } = parseResult.data;
-    const lyrics: ILyricText[] = [];
-    const times: number[] = [];
-
-    for (const line of parsedLyrics) {
-      // 检查是否有逐字歌词
-      const hasWords = line.words && line.words.length > 0;
-
-      lyrics.push({
-        text: line.fullText,
-        trText: '', // 翻译文本稍后处理
-        words: hasWords ? (line.words as IWordData[]) : undefined,
-        hasWordByWord: hasWords,
-        startTime: line.startTime,
-        duration: line.duration
-      });
-
-      // 时间数组使用秒为单位（与原有逻辑保持一致）
-      times.push(line.startTime / 1000);
-    }
-
-    return { lyrics, times };
-  } catch (error) {
-    console.error('解析歌词时发生错误:', error);
-    return { lyrics: [], times: [] };
-  }
+  const parsed = parsePlayerLyrics(lyricsString);
+  return { lyrics: parsed.lrcArray, times: parsed.lrcTimeArray };
 };
 
-const LYRIC_FIELDS = ['lrc', 'yrc', 'tlyric'] as const;
+const LYRIC_FIELDS = ['lrc', 'yrc', 'tlyric', 'ytlyric'] as const;
 const lyricRequests = new Map<string, Promise<ILyric>>();
 const MAX_LYRIC_CACHE_ENTRIES = 30;
 
@@ -255,7 +219,7 @@ async function fetchLrc(numericId: number, localUrl?: string): Promise<ILyric> {
     }
   }
 
-  const data = { lrc: '', yrc: '', tlyric: '' };
+  const data = { lrc: '', yrc: '', tlyric: '', ytlyric: '' };
   if (lyricData && typeof lyricData === 'object') {
     for (const key of LYRIC_FIELDS) {
       const section: unknown = Reflect.get(lyricData, key);
@@ -269,53 +233,19 @@ async function fetchLrc(numericId: number, localUrl?: string): Promise<ILyric> {
       }
     }
   }
-  const { lyrics, times } = parseLyrics(data.yrc || data.lrc);
-
-  let hasWordByWord = false;
-  for (const lyric of lyrics) {
-    if (lyric.hasWordByWord) {
-      hasWordByWord = true;
-      break;
-    }
+  let usesYrc = Boolean(data.yrc);
+  let parsed = parsePlayerLyrics(data.yrc || data.lrc);
+  if (usesYrc && !parsed.lrcArray.some((line) => (line.startTime ?? -1) >= 0) && data.lrc) {
+    parsed = parsePlayerLyrics(data.lrc);
+    usesYrc = false;
   }
-
-  if (data.tlyric) {
-    const { lyrics: tLyrics } = parseLyrics(data.tlyric);
-    if (tLyrics.length === lyrics.length) {
-      lyrics.forEach((item, index) => {
-        item.trText = item.text && tLyrics[index] ? tLyrics[index].text : '';
-      });
-    } else {
-      const tLyricMap = new Map<number, string>();
-      tLyrics.forEach((lyric) => {
-        if (lyric.text && lyric.startTime !== undefined) {
-          tLyricMap.set(lyric.startTime / 1000, lyric.text);
-        }
-      });
-      lyrics.forEach((item, index) => {
-        if (!item.text) {
-          item.trText = '';
-          return;
-        }
-        const currentTime = times[index];
-        let closestTime = -1;
-        let minDiff = 2.0;
-        for (const [tTime] of tLyricMap.entries()) {
-          const diff = Math.abs(tTime - currentTime);
-          if (diff < minDiff) {
-            minDiff = diff;
-            closestTime = tTime;
-          }
-        }
-        item.trText = closestTime !== -1 ? tLyricMap.get(closestTime) || '' : '';
-      });
-    }
-  } else {
-    lyrics.forEach((item) => {
-      item.trText = '';
-    });
+  const translation = usesYrc && data.ytlyric ? data.ytlyric : data.tlyric;
+  if (translation) {
+    const reference =
+      usesYrc && !data.ytlyric && data.lrc ? parsePlayerLyrics(data.lrc).lrcArray : undefined;
+    alignLyricTranslations(parsed.lrcArray, parsePlayerLyrics(translation).lrcArray, reference);
   }
-  return { lrcTimeArray: times, lrcArray: lyrics, hasWordByWord };
+  return parsed;
 }
 
 /**
