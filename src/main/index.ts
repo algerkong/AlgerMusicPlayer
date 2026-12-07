@@ -61,6 +61,7 @@ import { initializeFonts } from './modules/fonts';
 import { initializeLocalMusicScanner } from './modules/localMusicScanner';
 import { initializeLoginWindow } from './modules/loginWindow';
 import { initLxMusicHttp } from './modules/lxMusicHttp';
+import { initializeApplicationMenu, updateApplicationMenu } from './modules/menu';
 import { initializeMpris, updateMprisCurrentSong, updateMprisPlayState } from './modules/mpris';
 import { initializeOtherApi } from './modules/otherApi';
 import { initPluginMediaProxy } from './modules/pluginMediaProxy';
@@ -119,6 +120,9 @@ function initialize(configStore: any) {
 
   // 初始化托盘
   initializeTray(iconPath, mainWindow);
+
+  // 系统原生菜单（macOS 菜单栏及桌面快捷入口）
+  initializeApplicationMenu(mainWindow);
 
   // 启动音乐API
   startMusicApi();
@@ -231,6 +235,7 @@ if (!isSingleInstance) {
     i18n.global.locale = locale;
     // 更新托盘菜单
     updateTrayMenu(mainWindow);
+    updateApplicationMenu();
     // 通知所有窗口语言已更改
     mainWindow?.webContents.send('language-changed', locale);
   });

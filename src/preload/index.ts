@@ -3,10 +3,23 @@ import type { IpcRendererEvent } from 'electron';
 import { contextBridge, ipcRenderer } from 'electron';
 
 import type { AppUpdateState } from '../shared/appUpdate';
+import {
+  NATIVE_MENU_CHANNELS,
+  type NativeMenuCommand,
+  type NativeMenuState
+} from '../shared/nativeMenu';
 import type { WebdavConfig, WebdavResult } from '../shared/webdav';
 
 // Custom APIs for renderer
 const api = {
+  setNativeMenuState: (state: NativeMenuState): void => {
+    ipcRenderer.send(NATIVE_MENU_CHANNELS.state, state);
+  },
+  onNativeMenuCommand: (callback: (command: NativeMenuCommand) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, command: NativeMenuCommand) => callback(command);
+    ipcRenderer.on(NATIVE_MENU_CHANNELS.command, listener);
+    return () => ipcRenderer.removeListener(NATIVE_MENU_CHANNELS.command, listener);
+  },
   minimize: () => ipcRenderer.send('minimize-window'),
   maximize: () => ipcRenderer.send('maximize-window'),
   isMaximized: () => ipcRenderer.invoke('is-window-maximized') as Promise<boolean>,

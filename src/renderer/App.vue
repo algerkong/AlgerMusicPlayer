@@ -19,6 +19,7 @@ import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
 import DisclaimerModal from '@/components/common/DisclaimerModal.vue';
+import { useNativeMenu } from '@/hooks/useNativeMenu';
 import { usePlayerStore } from '@/store/modules/player';
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { useSettingsStore } from '@/store/modules/settings';
@@ -123,6 +124,7 @@ if (isElectron) {
 
 // 使用应用内快捷键
 useAppShortcuts();
+useNativeMenu();
 
 onMounted(async () => {
   playerStore.setIsPlay(false);
