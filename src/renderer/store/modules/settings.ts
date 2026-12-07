@@ -11,10 +11,11 @@ import {
   getCurrentTheme,
   getSystemTheme,
   ThemeType,
+  transitionTheme,
   watchSystemTheme
 } from '@/utils/theme';
 
-import { type AppUpdateState,createDefaultAppUpdateState } from '../../../shared/appUpdate';
+import { type AppUpdateState, createDefaultAppUpdateState } from '../../../shared/appUpdate';
 
 export const useSettingsStore = defineStore('settings', () => {
   const theme = ref<ThemeType>(getCurrentTheme());
@@ -31,6 +32,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 系统主题监听器清理函数
   let systemThemeCleanup: (() => void) | null = null;
+  let requestedTheme = theme.value;
 
   // 先声明 setData ref 但不初始化
   const setData = ref<any>({});
@@ -88,58 +90,46 @@ export const useSettingsStore = defineStore('settings', () => {
     });
   };
 
-  const toggleTheme = () => {
-    if (setData.value.autoTheme) {
-      // 如果是自动模式，切换到手动模式并设置相反的主题
-      const newTheme = theme.value === 'dark' ? 'light' : 'dark';
-      setSetData({
-        autoTheme: false,
-        manualTheme: newTheme
-      });
-      theme.value = newTheme;
-      applyTheme(newTheme);
-      // 停止监听系统主题
-      if (systemThemeCleanup) {
-        systemThemeCleanup();
-        systemThemeCleanup = null;
+  const changeTheme = (newTheme: ThemeType, animate = true): Promise<void> => {
+    requestedTheme = newTheme;
+    return transitionTheme(
+      () => {
+        theme.value = newTheme;
+        applyTheme(newTheme);
+      },
+      {
+        animate: animate && !setData.value.noAnimate && theme.value !== newTheme,
+        duration: 650 / (setData.value.animationSpeed || 1)
       }
-    } else {
-      // 手动模式下正常切换
-      const newTheme = theme.value === 'dark' ? 'light' : 'dark';
-      theme.value = newTheme;
-      setSetData({ manualTheme: newTheme });
-      applyTheme(newTheme);
-    }
+    ).catch((error) => {
+      console.error('应用主题失败:', error);
+    });
   };
 
-  const setAutoTheme = (auto: boolean) => {
+  const toggleTheme = (): Promise<void> => {
+    const newTheme = requestedTheme === 'dark' ? 'light' : 'dark';
+    setSetData({ autoTheme: false, manualTheme: newTheme });
+    systemThemeCleanup?.();
+    systemThemeCleanup = null;
+    return changeTheme(newTheme);
+  };
+
+  const setAutoTheme = (auto: boolean, animate = true): Promise<void> => {
     setSetData({ autoTheme: auto });
+    systemThemeCleanup?.();
+    systemThemeCleanup = null;
 
     if (auto) {
-      // 启用自动模式
-      const systemTheme = getSystemTheme();
-      theme.value = systemTheme;
-      applyTheme(systemTheme);
-
-      // 开始监听系统主题变化
+      const transition = changeTheme(getSystemTheme(), animate);
       systemThemeCleanup = watchSystemTheme((newTheme) => {
         if (setData.value.autoTheme) {
-          theme.value = newTheme;
-          applyTheme(newTheme);
+          void changeTheme(newTheme);
         }
       });
-    } else {
-      // 切换到手动模式
-      const manualTheme = setData.value.manualTheme || 'light';
-      theme.value = manualTheme;
-      applyTheme(manualTheme);
-
-      // 停止监听系统主题
-      if (systemThemeCleanup) {
-        systemThemeCleanup();
-        systemThemeCleanup = null;
-      }
+      return transition;
     }
+
+    return changeTheme(setData.value.manualTheme || 'light', animate);
   };
 
   const setMiniMode = (value: boolean) => {
@@ -191,15 +181,11 @@ export const useSettingsStore = defineStore('settings', () => {
     // setData.value = savedSettings;
   };
 
-  const initializeTheme = () => {
-    // 根据设置初始化主题
+  const initializeTheme = (): Promise<void> => {
     if (setData.value.autoTheme) {
-      setAutoTheme(true);
-    } else {
-      const manualTheme = setData.value.manualTheme || getCurrentTheme();
-      theme.value = manualTheme;
-      applyTheme(manualTheme);
+      return setAutoTheme(true, false);
     }
+    return changeTheme(setData.value.manualTheme || getCurrentTheme(), false);
   };
 
   const initializeSystemFonts = async () => {
