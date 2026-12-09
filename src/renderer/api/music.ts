@@ -58,7 +58,10 @@ export const getMusicUrl = async (id: number, isDownloaded: boolean = false) => 
     params: {
       id,
       level: settingStore.setData.musicQuality || 'higher',
-      encodeType: settingStore.setData.musicQuality == 'lossless' ? 'aac' : 'flac'
+      encodeType: settingStore.setData.musicQuality == 'lossless' ? 'aac' : 'flac',
+      // 网易云内置 API 默认走 eapi + PC 指纹，播放地址 v1 接口会返回
+      // -460「网络环境存在风险」；显式改走 weapi 才能拿到可播放直链。
+      crypto: 'weapi'
     }
   });
 };
