@@ -1,15 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SongResult } from '@/types/music';
+import type * as Utils from '@/utils';
 
-const mocks = vi.hoisted(() => ({ isElectron: false }));
-
-vi.mock('@/utils', () => ({
-  get isElectron() {
-    return mocks.isElectron;
-  },
-  getImgUrl: (url: string) => url
+const mocks = vi.hoisted(() => ({
+  isElectron: false,
+  settings: { setData: {}, isMobile: false }
 }));
+
+vi.mock('@/store/modules/settings', () => ({
+  useSettingsStore: () => mocks.settings
+}));
+
+vi.mock('@/utils', async (importOriginal) => {
+  const { normalizeMediaUrl } = await importOriginal<typeof Utils>();
+  return {
+    get isElectron() {
+      return mocks.isElectron;
+    },
+    getImgUrl: (url: string) => url,
+    normalizeMediaUrl
+  };
+});
 
 class TestAudio extends EventTarget {
   static instances: TestAudio[] = [];
@@ -174,7 +186,10 @@ describe('audio loading ownership (#769)', () => {
     vi.stubGlobal('AudioContext', TestAudioContext);
     vi.stubGlobal('MediaError', { MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
     vi.stubGlobal('navigator', {});
-    vi.stubGlobal('window', { addEventListener: vi.fn() });
+    vi.stubGlobal('window', {
+      location: { protocol: 'https:' },
+      addEventListener: vi.fn()
+    });
     vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
     service = (await import('@/services/audioService')).audioService;
     audio = TestAudio.instances[0];
@@ -186,6 +201,45 @@ describe('audio loading ownership (#769)', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  it.each([
+    {
+      protocol: 'https:',
+      url: 'http://m801.music.126.net/audio.mp3?br=128000&id=1',
+      expectedUrl: 'https://m801.music.126.net/audio.mp3?br=128000&id=1'
+    },
+    {
+      protocol: 'https:',
+      url: 'http://music.163.com/audio.mp3',
+      expectedUrl: 'https://music.163.com/audio.mp3'
+    },
+    {
+      protocol: 'http:',
+      url: 'http://m801.music.126.net/audio.mp3',
+      expectedUrl: 'http://m801.music.126.net/audio.mp3'
+    },
+    {
+      protocol: 'https:',
+      url: 'http://cdn.example.com/audio.mp3',
+      expectedUrl: 'http://cdn.example.com/audio.mp3'
+    },
+    {
+      protocol: 'https:',
+      url: 'http://music.126.net.example.com/audio.mp3',
+      expectedUrl: 'http://music.126.net.example.com/audio.mp3'
+    }
+  ])(
+    'normalizes the media source on $protocol pages ($url)',
+    async ({ protocol, url, expectedUrl }) => {
+      window.location.protocol = protocol;
+      const song = makeSong(1, url);
+      const playback = service.play(url, song);
+      audio.ready();
+
+      await expect(playback).resolves.toBe(audio);
+      expect(audio.src).toBe(expectedUrl);
+    }
+  );
 
   it('cancels a scheduled online retry when a local song starts', async () => {
     const remote = makeSong(1, 'https://example.com/old.mp3');
