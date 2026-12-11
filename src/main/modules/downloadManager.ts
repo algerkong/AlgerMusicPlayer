@@ -21,11 +21,11 @@ import { getStore } from './config';
 import {
   buildDownloadTags,
   getDownloadArtistNames,
+  MP3_WRITE_OPTIONS,
   readEmbeddedLyrics,
   toFlacTags,
   toTagPatch
 } from './downloadMetadata';
-import { writeMp3Tags } from './id3Writer';
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -770,8 +770,8 @@ class DownloadManager {
 
     try {
       if (fileFormat === '.mp3') {
-        // ID3v2.3 + ID3v1：酷狗等播放器读不了 ID3v2.4（#793）
-        await writeMp3Tags(task.tempFilePath, tags);
+        // UTF-16 文本帧：酷狗等播放器读不了 UTF-8 的 ID3 文本（#793）
+        await mm.updateFile(task.tempFilePath, toTagPatch(tags), MP3_WRITE_OPTIONS);
       } else if (fileFormat === '.flac') {
         await writeFlacTags(toFlacTags(tags), task.tempFilePath);
       } else {
