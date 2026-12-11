@@ -2,6 +2,7 @@ import type { FlacTags } from 'flac-tagger';
 import * as mm from 'music-metadata';
 
 type DownloadTagPatch = Parameters<typeof mm.updateFile>[1];
+type DownloadWriteOptions = NonNullable<Parameters<typeof mm.updateFile>[2]>;
 
 type DownloadTagInfo = {
   name?: string;
@@ -24,6 +25,20 @@ export type DownloadTags = {
   year?: string;
   cover?: { mime: string; data: Buffer };
   lyrics?: string;
+};
+
+/**
+ * MP3 的写入选项。
+ *
+ * - `id3TextEncoding: 'utf-16'`：ID3 文本帧用 UTF-16 编码。music-metadata 默认写 UTF-8，
+ *   酷狗等播放器读不出 UTF-8，导入后歌名显示成文件名、歌手显示「未知歌手」，
+ *   也就匹配不到歌词和评论（#793）。UTF-16 是各家播放器都认的编码。
+ * - `replaceId3: true`：丢弃源站文件自带的 ID3v2 / ID3v1 标签，只保留本次写入的内容，
+ *   避免残留的旧 ID3v1 被只读 ID3v1 的播放器读到。
+ */
+export const MP3_WRITE_OPTIONS: DownloadWriteOptions = {
+  id3TextEncoding: 'utf-16',
+  replaceId3: true
 };
 
 /** ID3 SYLT / music-metadata 的毫秒时间戳格式 */
@@ -111,14 +126,14 @@ export function toFlacTags(tags: DownloadTags): FlacTags {
 }
 
 /**
- * music-metadata 的通用标签补丁，用于 MP3 / FLAC 以外的容器（M4A、Ogg、Opus 等），
- * 由它按容器映射到 iTunes 原子或 Vorbis Comment。
+ * music-metadata 的通用标签补丁，用于 FLAC 以外的容器（MP3、M4A、Ogg、Opus 等），
+ * 由它按容器映射到 ID3v2、iTunes 原子或 Vorbis Comment。
  */
 export function toTagPatch(tags: DownloadTags): DownloadTagPatch {
   return {
     title: tags.title,
     artist: tags.artist,
-    albumartist: tags.artist,
+    albumArtist: tags.artist,
     album: tags.album,
     track: tags.track ? { no: tags.track } : undefined,
     date: tags.year,
