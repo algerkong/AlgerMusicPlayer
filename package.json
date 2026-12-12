@@ -168,7 +168,7 @@
         "NSDownloadsFolderUsageDescription": "Application requests access to the user's Downloads folder."
       },
       "notarize": false,
-      "identity": null,
+      "identity": "-",
       "type": "distribution",
       "binaries": [
         "Contents/MacOS/AlgerMusicPlayer"
