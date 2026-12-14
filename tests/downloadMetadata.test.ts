@@ -2,14 +2,20 @@ import * as fs from 'fs';
 import * as mm from 'music-metadata';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   buildDownloadTags,
+  compressOversizedCover,
+  COVER_JPEG_QUALITY,
+  type CoverImageCodec,
   detectAudioExtensionFromMetadata,
   extractLyricsText,
   getDownloadArtistNames,
+  MAX_COVER_DIMENSION,
+  MAX_COVER_SIZE_BYTES,
   readEmbeddedLyrics,
+  type ResizableCoverImage,
   toTagPatch,
   writeDownloadTags
 } from '../src/main/modules/downloadMetadata';
@@ -451,5 +457,145 @@ describe('writeDownloadTags across containers', () => {
     const { common } = await mm.parseFile(m4aPath, { duration: false });
     expect(common.title).toBe('Fallback Title');
     expect(common.artist).toBe('Fallback Artist');
+  });
+});
+
+describe('compressOversizedCover (#462)', () => {
+  const createMockCodec = (config: {
+    empty?: boolean;
+    size?: { width: number; height: number };
+    jpegOutput?: Buffer;
+    throwOnDecode?: boolean;
+  }) => {
+    const resizeSpy = vi.fn();
+    const toJpegSpy = vi.fn(() => config.jpegOutput ?? SAMPLE_JPEG);
+    const makeImage = (): ResizableCoverImage => ({
+      isEmpty: () => config.empty ?? false,
+      getSize: () => config.size ?? { width: 3200, height: 2400 },
+      resize: (opts) => {
+        resizeSpy(opts);
+        return makeImage();
+      },
+      toJPEG: (quality) => toJpegSpy(quality)
+    });
+
+    const createFromBuffer = vi.fn((_buffer: Buffer) => {
+      if (config.throwOnDecode) {
+        throw new Error('decode failed');
+      }
+      return makeImage();
+    });
+
+    const codec: CoverImageCodec = { createFromBuffer };
+    return { codec, createFromBuffer, resizeSpy, toJpegSpy };
+  };
+
+  it('returns null for empty cover buffer without invoking codec', () => {
+    const { codec, createFromBuffer } = createMockCodec({});
+    expect(compressOversizedCover(Buffer.alloc(0), codec)).toBeNull();
+    expect(createFromBuffer).not.toHaveBeenCalled();
+  });
+
+  it('returns original buffer untouched when size is within 2MB threshold', () => {
+    const { codec, createFromBuffer } = createMockCodec({});
+    const exactLimit = Buffer.alloc(MAX_COVER_SIZE_BYTES, 0x22);
+
+    const result = compressOversizedCover(exactLimit, codec);
+
+    expect(result).toBe(exactLimit);
+    expect(createFromBuffer).not.toHaveBeenCalled();
+  });
+
+  it('scales oversized landscape and portrait images proportionally into 1600px and encodes JPEG 80', () => {
+    const oversized = Buffer.alloc(MAX_COVER_SIZE_BYTES + 1, 0x33);
+
+    const landscape = createMockCodec({ size: { width: 3200, height: 2400 } });
+    const landscapeResult = compressOversizedCover(oversized, landscape.codec);
+    expect(landscapeResult).toEqual(SAMPLE_JPEG);
+    expect(landscape.resizeSpy).toHaveBeenCalledWith({
+      width: MAX_COVER_DIMENSION,
+      height: 1200,
+      quality: 'good'
+    });
+    expect(landscape.toJpegSpy).toHaveBeenCalledWith(COVER_JPEG_QUALITY);
+
+    const portrait = createMockCodec({ size: { width: 2000, height: 4000 } });
+    const portraitResult = compressOversizedCover(oversized, portrait.codec);
+    expect(portraitResult).toEqual(SAMPLE_JPEG);
+    expect(portrait.resizeSpy).toHaveBeenCalledWith({
+      width: 800,
+      height: MAX_COVER_DIMENSION,
+      quality: 'good'
+    });
+  });
+
+  it('skips redundant resize when oversized cover is already within max dimensions', () => {
+    const oversizedPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      Buffer.alloc(MAX_COVER_SIZE_BYTES, 0x44)
+    ]);
+    const { codec, resizeSpy, toJpegSpy } = createMockCodec({
+      size: { width: 1200, height: 1200 }
+    });
+
+    const result = compressOversizedCover(oversizedPng, codec);
+
+    expect(result).toEqual(SAMPLE_JPEG);
+    expect(resizeSpy).not.toHaveBeenCalled();
+    expect(toJpegSpy).toHaveBeenCalledWith(COVER_JPEG_QUALITY);
+
+    // Compressed JPEG cover should be tagged as image/jpeg even when source was PNG
+    const tags = buildDownloadTags({ name: 'Song' }, 'Artist', 'Song', result, '');
+    expect(tags.cover?.mime).toBe('image/jpeg');
+  });
+
+  it('clamps resized dimensions to at least 1px for extreme aspect ratios', () => {
+    const oversized = Buffer.alloc(MAX_COVER_SIZE_BYTES + 10, 0x55);
+    const { codec, resizeSpy } = createMockCodec({ size: { width: 10000, height: 2 } });
+
+    compressOversizedCover(oversized, codec);
+
+    expect(resizeSpy).toHaveBeenCalledWith({
+      width: MAX_COVER_DIMENSION,
+      height: 1,
+      quality: 'good'
+    });
+  });
+
+  it('returns null when oversized cover cannot be decoded or encodes to empty buffer', () => {
+    const oversized = Buffer.alloc(MAX_COVER_SIZE_BYTES + 10, 0x66);
+
+    const unreadable = createMockCodec({ empty: true });
+    expect(compressOversizedCover(oversized, unreadable.codec)).toBeNull();
+
+    const zeroDim = createMockCodec({ size: { width: 0, height: 100 } });
+    expect(compressOversizedCover(oversized, zeroDim.codec)).toBeNull();
+
+    const emptyJpeg = createMockCodec({ jpegOutput: Buffer.alloc(0) });
+    expect(compressOversizedCover(oversized, emptyJpeg.codec)).toBeNull();
+  });
+
+  it('keeps original buffer when re-encoded JPEG is not smaller than source', () => {
+    const oversized = Buffer.alloc(MAX_COVER_SIZE_BYTES + 10, 0x77);
+    const largerJpeg = Buffer.alloc(oversized.length + 100, 0x88);
+    const { codec } = createMockCodec({
+      size: { width: 1500, height: 1500 },
+      jpegOutput: largerJpeg
+    });
+
+    expect(compressOversizedCover(oversized, codec)).toBe(oversized);
+  });
+
+  it('falls back to original buffer when codec throws unexpectedly', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const oversized = Buffer.alloc(MAX_COVER_SIZE_BYTES + 10, 0x99);
+      const { codec } = createMockCodec({ throwOnDecode: true });
+
+      expect(compressOversizedCover(oversized, codec)).toBe(oversized);
+      expect(errorSpy).toHaveBeenCalledOnce();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

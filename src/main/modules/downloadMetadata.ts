@@ -28,6 +28,33 @@ export type DownloadTags = {
   lyrics?: string;
 };
 
+/** 与 Electron `nativeImage` 形状兼容的最小封面图像接口，便于纯 Node 单测注入。 */
+export type ResizableCoverImage = {
+  isEmpty(): boolean;
+  getSize(): { width: number; height: number };
+  resize(options: {
+    width: number;
+    height: number;
+    quality?: 'good' | 'better' | 'best';
+  }): ResizableCoverImage;
+  toJPEG(quality: number): Buffer;
+};
+
+export type CoverImageCodec = {
+  createFromBuffer(buffer: Buffer): ResizableCoverImage;
+};
+
+export type CompressCoverOptions = {
+  maxBytes?: number;
+  maxDimension?: number;
+  jpegQuality?: number;
+};
+
+/** 封面超过该体积（2MB）时触发压缩，避免大封面拖慢写入或超出部分播放器/容器限制（#462）。 */
+export const MAX_COVER_SIZE_BYTES = 2 * 1024 * 1024;
+export const MAX_COVER_DIMENSION = 1600;
+export const COVER_JPEG_QUALITY = 80;
+
 /**
  * 走 music-metadata ID3v2 写入器的容器（ADTS AAC / WAV）选项：
  * - `id3TextEncoding: 'utf-16'`：避免部分播放器无法解码 UTF-8 编码的 ID3 文本帧；
@@ -79,6 +106,66 @@ function getCoverMime(coverImageBuffer: Buffer): string {
   return coverImageBuffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
     ? 'image/png'
     : 'image/jpeg';
+}
+
+/**
+ * 压缩超过阈值（默认 2MB）的下载封面图片（#462）：
+ * - 空数据返回 null；
+ * - 未超过阈值时保留原图，不做重编码；
+ * - 超过阈值时使用注入的图像编解码器（主进程传入 Electron `nativeImage`）解码：
+ *   - 无法解码或产出空字节时返回 null，避免写入损坏封面；
+ *   - 最长边大于 `maxDimension`（默认 1600px）时等比缩放，否则跳过无意义的 resize；
+ *   - 转为 JPEG（默认质量 80），仅在体积确实变小时采用压缩结果；
+ *   - 编解码过程抛异常时回退原图。
+ */
+export function compressOversizedCover(
+  buffer: Buffer,
+  codec: CoverImageCodec,
+  options: CompressCoverOptions = {}
+): Buffer | null {
+  if (!buffer || buffer.length === 0) {
+    return null;
+  }
+
+  const maxBytes = options.maxBytes ?? MAX_COVER_SIZE_BYTES;
+  if (buffer.length <= maxBytes) {
+    return buffer;
+  }
+
+  const maxDimension = options.maxDimension ?? MAX_COVER_DIMENSION;
+  const jpegQuality = options.jpegQuality ?? COVER_JPEG_QUALITY;
+
+  try {
+    const image = codec.createFromBuffer(buffer);
+    if (image.isEmpty()) {
+      return null;
+    }
+
+    const { width, height } = image.getSize();
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+
+    let outputImage = image;
+    if (width > maxDimension || height > maxDimension) {
+      const ratio = Math.min(maxDimension / width, maxDimension / height);
+      outputImage = image.resize({
+        width: Math.max(1, Math.round(width * ratio)),
+        height: Math.max(1, Math.round(height * ratio)),
+        quality: 'good'
+      });
+    }
+
+    const jpegBuffer = outputImage.toJPEG(jpegQuality);
+    if (!jpegBuffer || jpegBuffer.length === 0) {
+      return null;
+    }
+
+    return jpegBuffer.length < buffer.length ? jpegBuffer : buffer;
+  } catch (error) {
+    console.error('Failed to compress oversized cover image:', error);
+    return buffer;
+  }
 }
 
 function getTrackNumber(value: number | string | undefined): number | undefined {

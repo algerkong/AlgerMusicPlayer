@@ -19,6 +19,7 @@ import { parsePluginMediaUrl } from '../../shared/musicSourcePlugin';
 import { getStore } from './config';
 import {
   buildDownloadTags,
+  compressOversizedCover,
   detectAudioExtensionFromMetadata,
   getDownloadArtistNames,
   readEmbeddedLyrics,
@@ -689,11 +690,11 @@ class DownloadManager {
     try {
       const picUrl = task.songInfo?.picUrl || task.songInfo?.al?.picUrl;
       if (picUrl && picUrl !== '/images/default_cover.png') {
+        let rawCoverBuffer: Buffer | null = null;
         if (picUrl.startsWith('data:')) {
           const base64Match = picUrl.match(/^data:[^;]+;base64,(.+)$/);
           if (base64Match) {
-            const decoded = Buffer.from(base64Match[1], 'base64');
-            coverImageBuffer = decoded.length > 0 ? decoded : null;
+            rawCoverBuffer = Buffer.from(base64Match[1], 'base64');
           }
         } else {
           const coverResponse = await axios({
@@ -702,42 +703,11 @@ class DownloadManager {
             responseType: 'arraybuffer',
             timeout: 10000
           });
+          rawCoverBuffer = Buffer.from(coverResponse.data);
+        }
 
-          const originalCoverBuffer = Buffer.from(coverResponse.data);
-          const TWO_MB = 2 * 1024 * 1024;
-
-          if (originalCoverBuffer.length > TWO_MB) {
-            try {
-              const image = nativeImage.createFromBuffer(originalCoverBuffer);
-              if (image.isEmpty()) {
-                // 无法解码的超大异常数据不能继续走 toJPEG，否则会产出 0 字节损坏封面
-                coverImageBuffer = null;
-              } else {
-                const size = image.getSize();
-                const maxSize = 1600;
-                let newWidth = size.width;
-                let newHeight = size.height;
-
-                if (size.width > maxSize || size.height > maxSize) {
-                  const ratio = Math.min(maxSize / size.width, maxSize / size.height);
-                  newWidth = Math.round(size.width * ratio);
-                  newHeight = Math.round(size.height * ratio);
-                }
-
-                const resizedImage = image.resize({
-                  width: newWidth,
-                  height: newHeight,
-                  quality: 'good'
-                });
-                const jpegBuffer = resizedImage.toJPEG(80);
-                coverImageBuffer = jpegBuffer.length > 0 ? jpegBuffer : null;
-              }
-            } catch {
-              coverImageBuffer = originalCoverBuffer;
-            }
-          } else if (originalCoverBuffer.length > 0) {
-            coverImageBuffer = originalCoverBuffer;
-          }
+        if (rawCoverBuffer && rawCoverBuffer.length > 0) {
+          coverImageBuffer = compressOversizedCover(rawCoverBuffer, nativeImage);
         }
       }
     } catch (coverError) {
