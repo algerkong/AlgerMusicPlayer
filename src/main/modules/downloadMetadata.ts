@@ -1,7 +1,9 @@
-import type { FlacTags } from 'flac-tagger';
 import * as mm from 'music-metadata';
 
+import { writeMp3Tags } from './id3Writer';
+
 type DownloadTagPatch = Parameters<typeof mm.updateFile>[1];
+type DownloadWriteOptions = NonNullable<Parameters<typeof mm.updateFile>[2]>;
 
 type DownloadTagInfo = {
   name?: string;
@@ -26,19 +28,48 @@ export type DownloadTags = {
   lyrics?: string;
 };
 
+/**
+ * 走 music-metadata ID3v2 写入器的容器（ADTS AAC / WAV）选项：
+ * - `id3TextEncoding: 'utf-16'`：避免部分播放器无法解码 UTF-8 编码的 ID3 文本帧；
+ * - `replaceId3: true`：替换源文件自带的旧 ID3v2.2/2.3/2.4 与尾部 ID3v1，避免旧版本写入报错或残留。
+ */
+export const ID3_WRITE_OPTIONS: DownloadWriteOptions = {
+  id3TextEncoding: 'utf-16',
+  replaceId3: true
+};
+
+/**
+ * 非 ID3 容器（FLAC / M4A / Ogg / Opus / APE / WV / WMA 等）的写入选项：
+ * - `stripFlacId3: true`：自动剥离源站 FLAC 头部非法附加的 ID3v2 标签；对其他容器由 music-metadata 自动忽略。
+ */
+export const DEFAULT_WRITE_OPTIONS: DownloadWriteOptions = {
+  stripFlacId3: true
+};
+
 /** ID3 SYLT / music-metadata 的毫秒时间戳格式 */
 const TIMESTAMP_FORMAT_MILLISECONDS = 2;
+/** MP4 trkn atom 使用 uint16 存音轨号 */
+const MAX_TRACK_NUMBER = 0xffff;
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+const ID3_EXTS = new Set(['.aac', '.wav']);
+const LRC_LINE_REGEX = /(?:^|[\r\n])[ \t]*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?]/;
+const NATIVE_LYRICS_IDS = new Set(['USLT', 'ULT', 'LYRICS', 'UNSYNCEDLYRICS', '©LYR', 'WM/LYRICS']);
+const USLT_LANGUAGE = 'chi';
+
+function stripNul(value: string): string {
+  return value.replace(/\0/g, '');
+}
 
 /**
  * 从下载歌曲信息中提取艺术家名称，多个艺术家使用中文顿号连接。
  * 与旧版下载标签写入行为保持一致。
  */
 export function getDownloadArtistNames(info: DownloadTagInfo | null | undefined): string {
-  return (
-    (info?.ar || info?.song?.artists)?.map((artist) => artist.name).join('\u3001') || '未知艺术家'
-  );
+  const names = (info?.ar || info?.song?.artists)
+    ?.map((artist) => stripNul(artist.name ?? ''))
+    .filter(Boolean);
+  return names && names.length > 0 ? names.join('、') : '未知艺术家';
 }
 
 /**
@@ -53,13 +84,23 @@ function getCoverMime(coverImageBuffer: Buffer): string {
 function getTrackNumber(value: number | string | undefined): number | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   const number = Number.parseInt(String(value), 10);
-  return Number.isFinite(number) && number > 0 ? number : undefined;
+  return Number.isFinite(number) && number > 0 && number <= MAX_TRACK_NUMBER ? number : undefined;
 }
 
 function getYear(value: number | string | Date | undefined): string | undefined {
-  if (value === undefined || value === null || value === '') return undefined;
+  if (
+    value === undefined ||
+    value === null ||
+    value === '' ||
+    value === 0 ||
+    (typeof value === 'string' && value.trim() === '0')
+  ) {
+    return undefined;
+  }
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? undefined : String(date.getFullYear());
+  if (Number.isNaN(date.getTime())) return undefined;
+  const year = date.getFullYear();
+  return Number.isFinite(year) && year > 0 ? String(year) : undefined;
 }
 
 function formatLrcTimestamp(milliseconds: number): string {
@@ -81,88 +122,213 @@ export function buildDownloadTags(
   coverImageBuffer: Buffer | null,
   lyricsContent: string
 ): DownloadTags {
+  const title = stripNul(info?.name ?? '') || undefined;
+  const artist = stripNul(artistNames) || '未知艺术家';
+  const album = stripNul(info?.al?.name || info?.song?.album?.name || info?.name || taskFilename);
+  const lyrics = stripNul(lyricsContent) || undefined;
+
   return {
-    title: info?.name || undefined,
-    artist: artistNames,
-    album: info?.al?.name || info?.song?.album?.name || info?.name || taskFilename,
+    title,
+    artist,
+    album,
     track: getTrackNumber(info?.no),
     year: getYear(info?.publishTime),
-    cover: coverImageBuffer
-      ? { mime: getCoverMime(coverImageBuffer), data: coverImageBuffer }
-      : undefined,
-    lyrics: lyricsContent || undefined
+    cover:
+      coverImageBuffer && coverImageBuffer.length > 0
+        ? { mime: getCoverMime(coverImageBuffer), data: coverImageBuffer }
+        : undefined,
+    lyrics
   };
 }
 
 /**
- * FLAC 的 Vorbis Comment。没有值的字段不写，避免文件里出现空的 TRACKNUMBER / DATE。
- */
-export function toFlacTags(tags: DownloadTags): FlacTags {
-  const tagMap: FlacTags['tagMap'] = { ARTIST: tags.artist, ALBUM: tags.album };
-  if (tags.title) tagMap.TITLE = tags.title;
-  if (tags.lyrics) tagMap.LYRICS = tags.lyrics;
-  if (tags.track) tagMap.TRACKNUMBER = String(tags.track);
-  if (tags.year) tagMap.DATE = tags.year;
-
-  return {
-    tagMap,
-    picture: tags.cover ? { buffer: tags.cover.data, mime: tags.cover.mime } : undefined
-  };
-}
-
-/**
- * music-metadata 的通用标签补丁，用于 MP3 / FLAC 以外的容器（M4A、Ogg、Opus 等），
- * 由它按容器映射到 iTunes 原子或 Vorbis Comment。
+ * music-metadata 的通用标签补丁，用于 MP3 以外的全部容器（FLAC、M4A、Ogg、Opus、WAV、AAC 等）。
+ *
+ * 对缺失的可选字段和 track.of 显式传 null：在未开启 replaceId3 的容器（如 FLAC / M4A / Ogg）中，
+ * undefined 表示保留源站旧值、null 才表示清除，避免源站脏封面、旧歌词或旧总轨数混入成品文件。
  */
 export function toTagPatch(tags: DownloadTags): DownloadTagPatch {
+  const title = tags.title ? stripNul(tags.title) : '';
+  const artist = stripNul(tags.artist);
+  const album = stripNul(tags.album);
+  const lyrics = tags.lyrics ? stripNul(tags.lyrics) : '';
+  const validTrack =
+    tags.track !== undefined &&
+    Number.isInteger(tags.track) &&
+    tags.track > 0 &&
+    tags.track <= MAX_TRACK_NUMBER
+      ? tags.track
+      : undefined;
+
   return {
-    title: tags.title,
-    artist: tags.artist,
-    albumartist: tags.artist,
-    album: tags.album,
-    track: tags.track ? { no: tags.track } : undefined,
-    date: tags.year,
-    picture: tags.cover
-      ? [{ type: 'Cover (front)', format: tags.cover.mime, data: tags.cover.data }]
-      : undefined,
-    lyrics: tags.lyrics
+    title: title || null,
+    artist: artist || null,
+    albumArtist: artist || null,
+    album: album || null,
+    track: validTrack ? { no: validTrack, of: null } : null,
+    date: tags.year ?? null,
+    picture:
+      tags.cover && tags.cover.data.length > 0
+        ? [{ type: 'Cover (front)', format: tags.cover.mime, data: tags.cover.data }]
+        : null,
+    lyrics: lyrics ? { language: USLT_LANGUAGE, text: lyrics } : null
   };
 }
 
 /**
- * 从 music-metadata 的 common.lyrics 中取出歌词文本。
- *
- * music-metadata 12 会把 Vorbis LYRICS 里的 LRC 和 ID3 SYLT 解析成 syncText，
- * 此时 text 只剩去掉时间轴的纯文本。渲染进程依赖 LRC 时间戳做歌词滚动，
- * 所以带毫秒时间轴的歌词要还原成 LRC。
+ * 根据 music-metadata 解析出的 container / codec 推断音频文件扩展名。
+ * 优先按具体容器名匹配，避免宽泛的 'MPEG' 抢先命中 'MPEG-4/AAC' 或 'ADTS/MPEG-4'。
  */
-export function extractLyricsText(lyrics: mm.ILyricsTag[] | undefined): string | null {
-  const entry = lyrics?.find((item) => item.syncText.length > 0 || item.text);
-  if (!entry) return null;
+export function detectAudioExtensionFromMetadata(
+  container: string | undefined,
+  codec: string | undefined,
+  fallbackType?: string
+): string {
+  const c = (container || '').toUpperCase();
+  const k = (codec || '').toUpperCase();
 
-  const isTimed =
+  if (c.includes('ADTS')) return '.aac';
+  if (c.includes('OGG')) return '.ogg';
+  if (c.includes('FLAC')) return '.flac';
+  if (
+    c.includes('M4A') ||
+    c.includes('MP4') ||
+    c.includes('MPEG-4') ||
+    c.includes('ISOM') ||
+    c.includes('QUICKTIME')
+  ) {
+    return '.m4a';
+  }
+  if (c.includes('WAVE') || c.includes('WAV')) return '.wav';
+  if (c === 'MPEG' || c.includes('MP3') || k.includes('LAYER 3') || k.includes('MP3')) {
+    return '.mp3';
+  }
+  if (c.includes('ASF') || k.includes('WMA')) return '.wma';
+  if (c.includes('MONKEY') || c === 'APE') return '.ape';
+  if (c.includes('WAVPACK')) return '.wv';
+  if (c.includes('MUSEPACK')) return '.mpc';
+
+  if (k.includes('FLAC')) return '.flac';
+  if (k.includes('VORBIS') || k.includes('OPUS')) return '.ogg';
+  if (k.includes('PCM')) return '.wav';
+  if (k.includes('AAC')) return '.aac';
+
+  return `.${(fallbackType || 'mp3').replace(/^\./, '').toLowerCase()}`;
+}
+
+/**
+ * 为下载完成的音频文件写入统一标签：
+ * - MP3：走 id3Writer（ID3v2.3 UTF-16 + ID3v1.1 GBK，并剥离源站旧 ID3 / APEv2）；
+ * - AAC / WAV：走 music-metadata ID3v2（UTF-16 + replaceId3），遇真实容器不符时自动降级重试；
+ * - FLAC / M4A / Ogg / Opus 等其余容器：统一走 music-metadata（FLAC 自动剥离非法前导 ID3）。
+ */
+export async function writeDownloadTags(
+  filePath: string,
+  fileFormat: string,
+  tags: DownloadTags
+): Promise<void> {
+  const format = fileFormat.toLowerCase();
+  if (format === '.mp3') {
+    await writeMp3Tags(filePath, tags);
+    return;
+  }
+
+  const patch = toTagPatch(tags);
+  if (ID3_EXTS.has(format)) {
+    try {
+      await mm.updateFile(filePath, patch, ID3_WRITE_OPTIONS);
+      return;
+    } catch (error) {
+      if (error instanceof mm.UnsupportedFeatureError) {
+        await mm.updateFile(filePath, patch, DEFAULT_WRITE_OPTIONS);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  await mm.updateFile(filePath, patch, DEFAULT_WRITE_OPTIONS);
+}
+
+function extractNativeLyricsTexts(native: mm.INativeTags | undefined): string[] {
+  if (!native) return [];
+
+  const texts: string[] = [];
+  for (const tags of Object.values(native)) {
+    for (const tag of tags) {
+      if (!NATIVE_LYRICS_IDS.has(tag.id.toUpperCase())) continue;
+      const value = tag.value as unknown;
+      const raw =
+        typeof value === 'string'
+          ? value
+          : value &&
+              typeof value === 'object' &&
+              'text' in value &&
+              typeof (value as { text?: unknown }).text === 'string'
+            ? (value as { text: string }).text
+            : '';
+      if (raw.trim()) {
+        texts.push(raw);
+      }
+    }
+  }
+  return texts;
+}
+
+function isTimedLyricsEntry(entry: mm.ILyricsTag): boolean {
+  return (
     entry.timeStampFormat === TIMESTAMP_FORMAT_MILLISECONDS &&
     entry.syncText.length > 0 &&
-    entry.syncText.every((line) => typeof line.timestamp === 'number');
-  if (isTimed) {
-    return entry.syncText
+    entry.syncText.every((line) => typeof line.timestamp === 'number')
+  );
+}
+
+function hasLrcTimestamp(text: string): boolean {
+  const normalized = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  return LRC_LINE_REGEX.test(normalized);
+}
+
+/**
+ * 从 music-metadata 解析结果中取出歌词文本。
+ *
+ * music-metadata 13 会对 ID3 USLT 和 Vorbis LYRICS 中的 LRC 执行 parseLrc()，
+ * 解析过程中会跳过 `[offset:...]` 偏移标签，且不把网易云 JSON 词曲行和无时间戳行放入 syncText。
+ * 因此若 native 中原本就保存着带 LRC 时间标签的文本，优先原样返回；
+ * 仅对二进制同步歌词（如 ID3 SYLT）或未传入 native 时从 syncText 重建 LRC。
+ */
+export function extractLyricsText(
+  lyrics: mm.ILyricsTag[] | undefined,
+  native?: mm.INativeTags
+): string | null {
+  const nativeTexts = extractNativeLyricsTexts(native);
+  const rawLrc = nativeTexts.find(hasLrcTimestamp);
+  if (rawLrc) return rawLrc;
+
+  const timedEntry = lyrics?.find(isTimedLyricsEntry);
+  if (timedEntry) {
+    return timedEntry.syncText
       .map((line) => `${formatLrcTimestamp(line.timestamp as number)}${line.text}`)
       .join('\n');
   }
 
-  return entry.text || entry.syncText.map((line) => line.text).join('\n') || null;
+  const entry = lyrics?.find((item) => item.text || item.syncText.length > 0);
+  if (entry) {
+    return entry.text || entry.syncText.map((line) => line.text).join('\n') || null;
+  }
+
+  return nativeTexts[0] ?? null;
 }
 
 /**
  * 读取内嵌歌词。music-metadata 将 ID3 USLT/SYLT、Vorbis LYRICS/UNSYNCEDLYRICS 等
- * 格式统一映射到 common.lyrics，因此无需按扩展名分支。
+ * 格式统一解析，因此无需按扩展名分支。
  *
  * 不做 access 预检：直接读，缺文件时靠 ENOENT 返回 null，省掉慢盘上的一轮 stat。
  */
 export async function readEmbeddedLyrics(filePath: string): Promise<string | null> {
   try {
     const metadata = await mm.parseFile(filePath);
-    return extractLyricsText(metadata.common.lyrics);
+    return extractLyricsText(metadata.common.lyrics, metadata.native);
   } catch (error: any) {
     // 文件已被外部删除是预期情况，静默返回 null
     if (error?.code === 'ENOENT') return null;

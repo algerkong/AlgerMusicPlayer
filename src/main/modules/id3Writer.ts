@@ -7,10 +7,11 @@ import type { DownloadTags } from './downloadMetadata';
 /**
  * MP3 标签写入：ID3v2.3（UTF-16）+ ID3v1.1（GBK）。
  *
- * 不用 music-metadata 写 MP3：它只产出 ID3v2.4 + UTF-8，酷狗等播放器读不出来，
- * 导入后歌名显示成文件名、歌手显示「未知歌手」，也就匹配不到歌词和评论（#793）。
+ * 不用 music-metadata 写 MP3：它目前只产出 ID3v2.4 且不写 ID3v1，
+ * 酷狗、部分车机和旧版 Windows 播放器存在 ID3v2.4 兼容风险（#793）。
  * ID3v2.3 + UTF-16 是各家播放器、Windows 资源管理器和车机都认的写法；
- * 文件尾再补一份 ID3v1，照顾只读 ID3v1 的播放器。国内播放器按 GBK 解读 ID3v1。
+ * 文件尾再补一份 ID3v1（GBK），照顾只读 ID3v1 的播放器。
+ * 同时剥离源站残留的 ID3v2 / ID3v1 / APEv2 标签，避免旧标签覆盖新元数据。
  */
 
 const ID3V2_HEADER_SIZE = 10;
@@ -21,6 +22,10 @@ const ID3V2_MAX_BODY_SIZE = 0x0fffffff;
 const ID3V1_SIZE = 128;
 const ID3V1_TEXT_SIZE = 30;
 const ID3V1_GENRE_NONE = 0xff;
+const APE_FOOTER_SIZE = 32;
+const APE_PREAMBLE = 'APETAGEX';
+const APE_FLAG_HAS_HEADER = 0x80000000;
+const APE_FLAG_IS_HEADER = 0x20000000;
 
 const ENCODING_LATIN1 = 0x00;
 const ENCODING_UTF16 = 0x01;
@@ -29,8 +34,12 @@ const PICTURE_TYPE_FRONT_COVER = 0x03;
 /** USLT 的 ISO-639-2 语言代码，沿用旧版写入的值 */
 const LYRICS_LANGUAGE = 'chi';
 
+function stripNul(text: string): string {
+  return text.replace(/\0/g, '');
+}
+
 function encodeUtf16(text: string): Buffer {
-  return Buffer.concat([UTF16LE_BOM, Buffer.from(text, 'utf16le')]);
+  return Buffer.concat([UTF16LE_BOM, Buffer.from(stripNul(text), 'utf16le')]);
 }
 
 function buildFrame(id: string, parts: Buffer[]): Buffer {
@@ -45,7 +54,8 @@ function buildFrame(id: string, parts: Buffer[]): Buffer {
 }
 
 function buildTextFrame(id: string, text: string | undefined): Buffer[] {
-  return text ? [buildFrame(id, [Buffer.of(ENCODING_UTF16), encodeUtf16(text)])] : [];
+  const cleaned = text ? stripNul(text) : '';
+  return cleaned ? [buildFrame(id, [Buffer.of(ENCODING_UTF16), encodeUtf16(cleaned)])] : [];
 }
 
 /**
@@ -61,7 +71,8 @@ export function buildId3v2Tag(tags: DownloadTags): Buffer {
     ...buildTextFrame('TYER', tags.year)
   ];
 
-  if (tags.lyrics) {
+  const lyrics = tags.lyrics ? stripNul(tags.lyrics) : '';
+  if (lyrics) {
     frames.push(
       buildFrame('USLT', [
         Buffer.of(ENCODING_UTF16),
@@ -69,12 +80,12 @@ export function buildId3v2Tag(tags: DownloadTags): Buffer {
         // 空的内容描述 + UTF-16 终止符
         UTF16LE_BOM,
         Buffer.alloc(2),
-        encodeUtf16(tags.lyrics)
+        encodeUtf16(lyrics)
       ])
     );
   }
 
-  if (tags.cover) {
+  if (tags.cover && tags.cover.data.length > 0) {
     frames.push(
       buildFrame('APIC', [
         Buffer.of(ENCODING_LATIN1),
@@ -110,7 +121,7 @@ function encodeGbkField(text: string): Buffer | null {
   const field = Buffer.alloc(ID3V1_TEXT_SIZE);
   let offset = 0;
 
-  for (const char of text) {
+  for (const char of stripNul(text)) {
     const bytes = iconv.encode(char, 'gbk');
     if (iconv.decode(bytes, 'gbk') !== char) return null;
     if (offset + bytes.length > ID3V1_TEXT_SIZE) break;
@@ -126,9 +137,10 @@ function encodeGbkField(text: string): Buffer | null {
  * 宁可不写，也不让优先读 ID3v1 的播放器显示成问号。
  */
 export function buildId3v1Tag(tags: DownloadTags): Buffer | null {
-  if (!tags.title) return null;
+  const cleanTitle = tags.title ? stripNul(tags.title) : '';
+  if (!cleanTitle) return null;
 
-  const title = encodeGbkField(tags.title);
+  const title = encodeGbkField(cleanTitle);
   const artist = encodeGbkField(tags.artist);
   if (!title || !artist) return null;
 
@@ -146,7 +158,42 @@ export function buildId3v1Tag(tags: DownloadTags): Buffer | null {
 }
 
 /**
- * 找出音频数据的范围：跳过文件头的 ID3v2 标签（可能有多个）和文件尾的 ID3v1 标签。
+ * 若 [start, end) 末尾存在 APEv1 / APEv2 标签（无论是否带只读标志），返回剥离后的新 end。
+ */
+async function tryStripTrailingApe(
+  file: fs.promises.FileHandle,
+  start: number,
+  end: number
+): Promise<number | null> {
+  if (end - start < APE_FOOTER_SIZE) return null;
+
+  const footer = Buffer.alloc(APE_FOOTER_SIZE);
+  await file.read(footer, 0, APE_FOOTER_SIZE, end - APE_FOOTER_SIZE);
+  if (footer.toString('latin1', 0, 8) !== APE_PREAMBLE) return null;
+
+  const version = footer.readUInt32LE(8);
+  const tagSize = footer.readUInt32LE(12);
+  const flags = footer.readUInt32LE(20);
+  if ((version !== 1000 && version !== 2000) || tagSize < APE_FOOTER_SIZE) return null;
+  // Footer 不应带 isHeader 标志位
+  if ((flags & APE_FLAG_IS_HEADER) !== 0) return null;
+
+  let apeStart = end - tagSize;
+  if (apeStart < start) return null;
+
+  if ((flags & APE_FLAG_HAS_HEADER) !== 0) {
+    if (apeStart - APE_FOOTER_SIZE < start) return null;
+    const header = Buffer.alloc(8);
+    await file.read(header, 0, 8, apeStart - APE_FOOTER_SIZE);
+    if (header.toString('latin1', 0, 8) !== APE_PREAMBLE) return null;
+    apeStart -= APE_FOOTER_SIZE;
+  }
+
+  return apeStart;
+}
+
+/**
+ * 找出音频数据的范围：跳过文件头的 ID3v2 标签（可能有多个）和文件尾的 APEv2 / ID3v1 标签。
  */
 async function locateAudio(file: fs.promises.FileHandle): Promise<{ start: number; end: number }> {
   const { size } = await file.stat();
@@ -161,22 +208,38 @@ async function locateAudio(file: fs.promises.FileHandle): Promise<{ start: numbe
       ((header[7] & 0x7f) << 14) |
       ((header[8] & 0x7f) << 7) |
       (header[9] & 0x7f);
-    start += ID3V2_HEADER_SIZE + bodySize + (header[5] & ID3V2_FLAG_FOOTER ? ID3V2_FOOTER_SIZE : 0);
+    // 只有 ID3v2.4 才定义了 0x10 footer 标志位，ID3v2.3 的保留位不能多跳 10 字节
+    const footerSize =
+      header[3] >= 4 && (header[5] & ID3V2_FLAG_FOOTER) !== 0 ? ID3V2_FOOTER_SIZE : 0;
+    start += ID3V2_HEADER_SIZE + bodySize + footerSize;
   }
   // 标签长度超出文件说明文件已损坏或不完整，不能按这个偏移去截音频
   if (start > size) throw new Error('ID3v2 tag exceeds file size');
 
   let end = size;
-  if (end - start >= ID3V1_SIZE) {
-    await file.read(header, 0, 3, end - ID3V1_SIZE);
-    if (header.toString('latin1', 0, 3) === 'TAG') end -= ID3V1_SIZE;
+  const id3v1Marker = Buffer.alloc(3);
+  while (end > start) {
+    // 优先检测 APEv2：131 字节的 APEv2 距尾 128 字节处正好落在 "APETAGEX" 中的 "TAG" 上
+    const apeStart = await tryStripTrailingApe(file, start, end);
+    if (apeStart !== null) {
+      end = apeStart;
+      continue;
+    }
+    if (end - start >= ID3V1_SIZE) {
+      await file.read(id3v1Marker, 0, 3, end - ID3V1_SIZE);
+      if (id3v1Marker.toString('latin1', 0, 3) === 'TAG') {
+        end -= ID3V1_SIZE;
+        continue;
+      }
+    }
+    break;
   }
 
   return { start, end };
 }
 
 /**
- * 用新标签替换 MP3 文件里原有的 ID3v2 / ID3v1 标签，音频数据原样保留。
+ * 用新标签替换 MP3 文件里原有的 ID3v2 / ID3v1 / APEv2 标签，音频数据原样保留。
  *
  * 流式写到同目录的暂存文件再改名覆盖，不把整首歌读进内存；
  * 失败时原文件不动。暂存文件以 .tmp 结尾，异常退出后由下载管理器启动时回收。

@@ -272,7 +272,7 @@ async function parseMetadata(filePath: string): Promise<LocalMusicMeta> {
       album: common.album || fallback.album,
       duration: format.duration ? Math.round(format.duration * 1000) : 0,
       coverPath: await extractCoverToFile(common.picture?.[0], filePath),
-      lyrics: extractLyricsText(common.lyrics),
+      lyrics: extractLyricsText(common.lyrics, metadata.native),
       fileSize,
       modifiedTime
     };
