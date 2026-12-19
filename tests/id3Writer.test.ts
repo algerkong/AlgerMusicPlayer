@@ -5,8 +5,12 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { type DownloadTags, readEmbeddedLyrics } from '../src/main/modules/downloadMetadata';
-import { buildId3v1Tag, buildId3v2Tag, writeMp3Tags } from '../src/main/modules/id3Writer';
+import {
+  type DownloadTags,
+  readEmbeddedLyrics,
+  writeDownloadTags
+} from '../src/main/modules/downloadMetadata';
+import { buildId3v1Tag } from '../src/main/modules/id3Writer';
 
 /** 20 个 MPEG-1 Layer III 帧（128 kbps / 44.1 kHz，每帧 417 字节） */
 const AUDIO = Buffer.concat(
@@ -87,7 +91,7 @@ function buildApeV2Tag(
     : Buffer.concat([itemsBuf, makeHeaderOrFooter(false)]);
 }
 
-describe('writeMp3Tags', () => {
+describe('writeDownloadTags for MP3', () => {
   let dir: string;
   let file: string;
 
@@ -103,7 +107,7 @@ describe('writeMp3Tags', () => {
   it('replaces the source tags with ID3v2.3 + ID3v1 and keeps the audio byte-identical', async () => {
     await fs.promises.writeFile(file, Buffer.concat([LEGACY_ID3V2, AUDIO, LEGACY_ID3V1]));
 
-    await writeMp3Tags(file, TAGS);
+    await writeDownloadTags(file, '.mp3', TAGS);
 
     const written = await fs.promises.readFile(file);
     expect([...written.subarray(0, 5)]).toEqual([0x49, 0x44, 0x33, 0x03, 0x00]);
@@ -150,7 +154,7 @@ describe('writeMp3Tags', () => {
       Buffer.concat([LEGACY_ID3V2, AUDIO, readOnlyApe, LEGACY_ID3V1])
     );
 
-    await writeMp3Tags(file, TAGS);
+    await writeDownloadTags(file, '.mp3', TAGS);
 
     const written = await fs.promises.readFile(file);
     const id3v2Size =
@@ -170,7 +174,7 @@ describe('writeMp3Tags', () => {
     expect(ape131.length).toBe(131);
     await fs.promises.writeFile(file, Buffer.concat([AUDIO, ape131]));
 
-    await writeMp3Tags(file, { title: '밤편지 🌙', artist: 'IU', album: 'Palette' });
+    await writeDownloadTags(file, '.mp3', { title: '밤편지 🌙', artist: 'IU', album: 'Palette' });
 
     const written = await fs.promises.readFile(file);
     const id3v2Size =
@@ -192,7 +196,7 @@ describe('writeMp3Tags', () => {
     ]);
     await fs.promises.writeFile(file, Buffer.concat([nonStandardV23, AUDIO]));
 
-    await writeMp3Tags(file, { title: '밤편지', artist: 'IU', album: 'Palette' });
+    await writeDownloadTags(file, '.mp3', { title: '밤편지', artist: 'IU', album: 'Palette' });
 
     const written = await fs.promises.readFile(file);
     const id3v2Size =
@@ -203,7 +207,7 @@ describe('writeMp3Tags', () => {
   it('strips NUL characters and ignores empty cover buffers', async () => {
     await fs.promises.writeFile(file, AUDIO);
 
-    await writeMp3Tags(file, {
+    await writeDownloadTags(file, '.mp3', {
       title: '歌\0名',
       artist: '歌\0手',
       album: '专\0辑',
@@ -219,10 +223,40 @@ describe('writeMp3Tags', () => {
     expect(await readEmbeddedLyrics(file)).toBe('[00:01.00]第一句');
   });
 
+  it('keeps padding between the source tag and the first MPEG frame', async () => {
+    const padded = Buffer.concat([Buffer.alloc(1044), AUDIO]);
+    await fs.promises.writeFile(file, Buffer.concat([LEGACY_ID3V2, padded]));
+
+    await writeDownloadTags(file, '.mp3', { title: '밤편지', artist: 'IU', album: 'Palette' });
+
+    const written = await fs.promises.readFile(file);
+    const id3v2Size =
+      10 + ((written[6] << 21) | (written[7] << 14) | (written[8] << 7) | written[9]);
+    expect(written.subarray(id3v2Size).equals(padded)).toBe(true);
+  });
+
+  it('writes the year as TYER and keeps a slash in the artist name', async () => {
+    await fs.promises.writeFile(file, AUDIO);
+
+    await writeDownloadTags(file, '.mp3', {
+      title: 'T.N.T.',
+      artist: 'AC/DC',
+      album: 'T.N.T.',
+      year: '1975'
+    });
+
+    const { common, native } = await mm.parseFile(file, { duration: false, id3v23Separator: '' });
+    const frames = native['ID3v2.3'].map(({ id }) => id);
+    expect(frames).toContain('TYER');
+    expect(frames).not.toContain('TDRC');
+    expect(common.artist).toBe('AC/DC');
+    expect(common.year).toBe(1975);
+  });
+
   it('omits ID3v1 when the title has no GBK representation', async () => {
     await fs.promises.writeFile(file, AUDIO);
 
-    await writeMp3Tags(file, { title: '밤편지 🌙', artist: 'IU', album: 'Palette' });
+    await writeDownloadTags(file, '.mp3', { title: '밤편지 🌙', artist: 'IU', album: 'Palette' });
 
     const written = await fs.promises.readFile(file);
     expect(written.subarray(-AUDIO.length).equals(AUDIO)).toBe(true);
@@ -237,24 +271,16 @@ describe('writeMp3Tags', () => {
     ]);
     await fs.promises.writeFile(file, truncated);
 
-    await expect(writeMp3Tags(file, TAGS)).rejects.toThrow('ID3v2 tag exceeds file size');
+    await expect(writeDownloadTags(file, '.mp3', TAGS)).rejects.toThrow(
+      'ID3v2 tag exceeds file size'
+    );
 
     expect((await fs.promises.readFile(file)).equals(truncated)).toBe(true);
     expect(await fs.promises.readdir(dir)).toEqual(['song.tmp']);
   });
 });
 
-describe('buildId3v2Tag & buildId3v1Tag', () => {
-  it('omits APIC when cover buffer is empty', () => {
-    const tag = buildId3v2Tag({
-      title: 'T',
-      artist: 'A',
-      album: 'B',
-      cover: { mime: 'image/jpeg', data: Buffer.alloc(0) }
-    });
-    expect(tag.includes(Buffer.from('APIC'))).toBe(false);
-  });
-
+describe('buildId3v1Tag', () => {
   it('truncates long fields on a character boundary', () => {
     // 每个汉字在 GBK 里占 2 字节，前面的 1 个 ASCII 字符让 30 字节的边界落在汉字中间
     const tag = buildId3v1Tag({ title: `A${'山'.repeat(20)}`, artist: '草东没有派对', album: '' });

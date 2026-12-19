@@ -458,6 +458,19 @@ describe('writeDownloadTags across containers', () => {
     expect(common.title).toBe('Fallback Title');
     expect(common.artist).toBe('Fallback Artist');
   });
+
+  it('rejects an M4A file misclassified as .mp3 and leaves it untouched', async () => {
+    const m4aPath = path.join(dir, 'misclassified.mp3');
+    const m4a = makeMinimalM4a();
+    await fs.promises.writeFile(m4aPath, m4a);
+
+    await expect(
+      writeDownloadTags(m4aPath, '.mp3', { title: 'T', artist: 'A', album: 'B' })
+    ).rejects.toThrow();
+
+    expect((await fs.promises.readFile(m4aPath)).equals(m4a)).toBe(true);
+    expect(await fs.promises.readdir(dir)).toEqual(['misclassified.mp3']);
+  });
 });
 
 describe('compressOversizedCover (#462)', () => {
