@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import iconv from 'iconv-lite';
+import * as mm from 'music-metadata';
 import { pipeline } from 'stream/promises';
 
 import type { DownloadTags } from './downloadMetadata';
@@ -7,18 +8,16 @@ import type { DownloadTags } from './downloadMetadata';
 /**
  * MP3 标签写入：ID3v2.3（UTF-16）+ ID3v1.1（GBK）。
  *
- * 不用 music-metadata 写 MP3：它目前只产出 ID3v2.4 且不写 ID3v1，
- * 酷狗、部分车机和旧版 Windows 播放器存在 ID3v2.4 兼容风险（#793）。
- * ID3v2.3 + UTF-16 是各家播放器、Windows 资源管理器和车机都认的写法；
- * 文件尾再补一份 ID3v1（GBK），照顾只读 ID3v1 的播放器。
- * 同时剥离源站残留的 ID3v2 / ID3v1 / APEv2 标签，避免旧标签覆盖新元数据。
+ * ID3v2.3 由 music-metadata 写入：它与 UTF-16 是各家播放器、Windows 资源管理器和车机都认的写法，
+ * 而酷狗、部分车机和旧版 Windows 播放器存在 ID3v2.4 兼容风险（#793）。
+ * music-metadata 不写 ID3v1，所以文件尾由这里再补一份（GBK），照顾只读 ID3v1 的播放器。
+ * 写入前先剥离源站残留的 ID3v2 / ID3v1 / APEv2 标签，避免旧标签覆盖新元数据，
+ * 源站标签损坏或不规范时也不影响写入。
  */
 
 const ID3V2_HEADER_SIZE = 10;
 const ID3V2_FOOTER_SIZE = 10;
 const ID3V2_FLAG_FOOTER = 0x10;
-/** ID3v2 头部的长度字段是 28 位 syncsafe 整数 */
-const ID3V2_MAX_BODY_SIZE = 0x0fffffff;
 const ID3V1_SIZE = 128;
 const ID3V1_TEXT_SIZE = 30;
 const ID3V1_GENRE_NONE = 0xff;
@@ -27,90 +26,14 @@ const APE_PREAMBLE = 'APETAGEX';
 const APE_FLAG_HAS_HEADER = 0x80000000;
 const APE_FLAG_IS_HEADER = 0x20000000;
 
-const ENCODING_LATIN1 = 0x00;
-const ENCODING_UTF16 = 0x01;
-const UTF16LE_BOM = Buffer.from([0xff, 0xfe]);
-const PICTURE_TYPE_FRONT_COVER = 0x03;
-/** USLT 的 ISO-639-2 语言代码，沿用旧版写入的值 */
-const LYRICS_LANGUAGE = 'chi';
+/**
+ * 空的 ID3v2.3 标签，放在音频前面交给 music-metadata 填充。
+ * 有了它，标签与首个 MPEG 帧之间的填充字节会原样保留。
+ */
+const EMPTY_ID3V2_TAG = Buffer.from([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]);
 
 function stripNul(text: string): string {
   return text.replace(/\0/g, '');
-}
-
-function encodeUtf16(text: string): Buffer {
-  return Buffer.concat([UTF16LE_BOM, Buffer.from(stripNul(text), 'utf16le')]);
-}
-
-function buildFrame(id: string, parts: Buffer[]): Buffer {
-  const header = Buffer.alloc(10);
-  header.write(id, 0, 4, 'latin1');
-  // ID3v2.3 的帧长度是普通 32 位整数，不是 syncsafe
-  header.writeUInt32BE(
-    parts.reduce((size, part) => size + part.length, 0),
-    4
-  );
-  return Buffer.concat([header, ...parts]);
-}
-
-function buildTextFrame(id: string, text: string | undefined): Buffer[] {
-  const cleaned = text ? stripNul(text) : '';
-  return cleaned ? [buildFrame(id, [Buffer.of(ENCODING_UTF16), encodeUtf16(cleaned)])] : [];
-}
-
-/**
- * 生成完整的 ID3v2.3 标签。文本帧排在前面，体积大的封面放最后。
- */
-export function buildId3v2Tag(tags: DownloadTags): Buffer {
-  const frames = [
-    ...buildTextFrame('TIT2', tags.title),
-    ...buildTextFrame('TPE1', tags.artist),
-    ...buildTextFrame('TPE2', tags.artist),
-    ...buildTextFrame('TALB', tags.album),
-    ...buildTextFrame('TRCK', tags.track ? String(tags.track) : undefined),
-    ...buildTextFrame('TYER', tags.year)
-  ];
-
-  const lyrics = tags.lyrics ? stripNul(tags.lyrics) : '';
-  if (lyrics) {
-    frames.push(
-      buildFrame('USLT', [
-        Buffer.of(ENCODING_UTF16),
-        Buffer.from(LYRICS_LANGUAGE, 'latin1'),
-        // 空的内容描述 + UTF-16 终止符
-        UTF16LE_BOM,
-        Buffer.alloc(2),
-        encodeUtf16(lyrics)
-      ])
-    );
-  }
-
-  if (tags.cover && tags.cover.data.length > 0) {
-    frames.push(
-      buildFrame('APIC', [
-        Buffer.of(ENCODING_LATIN1),
-        Buffer.from(tags.cover.mime, 'latin1'),
-        // MIME 终止符、图片类型、空描述的终止符
-        Buffer.of(0x00, PICTURE_TYPE_FRONT_COVER, 0x00),
-        tags.cover.data
-      ])
-    );
-  }
-
-  const bodySize = frames.reduce((size, frame) => size + frame.length, 0);
-  if (bodySize > ID3V2_MAX_BODY_SIZE) {
-    throw new Error(`ID3v2 tag too large: ${bodySize} bytes`);
-  }
-
-  const header = Buffer.alloc(ID3V2_HEADER_SIZE);
-  header.write('ID3', 0, 3, 'latin1');
-  header[3] = 0x03; // 版本 2.3.0，标志位全 0
-  header[6] = (bodySize >>> 21) & 0x7f;
-  header[7] = (bodySize >>> 14) & 0x7f;
-  header[8] = (bodySize >>> 7) & 0x7f;
-  header[9] = bodySize & 0x7f;
-
-  return Buffer.concat([header, ...frames]);
 }
 
 /**
@@ -241,12 +164,14 @@ async function locateAudio(file: fs.promises.FileHandle): Promise<{ start: numbe
 /**
  * 用新标签替换 MP3 文件里原有的 ID3v2 / ID3v1 / APEv2 标签，音频数据原样保留。
  *
- * 流式写到同目录的暂存文件再改名覆盖，不把整首歌读进内存；
+ * 在同目录的暂存文件上完成全部步骤再改名覆盖，不把整首歌读进内存；
  * 失败时原文件不动。暂存文件以 .tmp 结尾，异常退出后由下载管理器启动时回收。
  */
-export async function writeMp3Tags(filePath: string, tags: DownloadTags): Promise<void> {
-  const id3v2 = buildId3v2Tag(tags);
-  const id3v1 = buildId3v1Tag(tags);
+export async function writeMp3Tags(
+  filePath: string,
+  tags: DownloadTags,
+  patch: Parameters<typeof mm.updateFile>[1]
+): Promise<void> {
   const stagingPath = `${filePath}.id3.tmp`;
 
   try {
@@ -254,16 +179,21 @@ export async function writeMp3Tags(filePath: string, tags: DownloadTags): Promis
     try {
       const { start, end } = await locateAudio(source);
       await pipeline(async function* () {
-        yield id3v2;
+        yield EMPTY_ID3V2_TAG;
         if (end > start) {
           yield* source.createReadStream({ start, end: end - 1, autoClose: false });
         }
-        if (id3v1) yield id3v1;
       }, fs.createWriteStream(stagingPath));
     } finally {
       // 改名前先关句柄：Windows 上覆盖一个仍被打开的文件会失败
       await source.close();
     }
+
+    const { format } = await mm.updateFile(stagingPath, patch, { id3Version: 3 });
+    // 扩展名误判时内容可能是 ADTS AAC，不补 ID3v1
+    const id3v1 = format === 'mp3' ? buildId3v1Tag(tags) : null;
+    if (id3v1) await fs.promises.appendFile(stagingPath, id3v1);
+
     await fs.promises.rename(stagingPath, filePath);
   } catch (error) {
     await fs.promises.rm(stagingPath, { force: true });

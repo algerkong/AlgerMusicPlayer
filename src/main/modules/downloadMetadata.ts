@@ -229,7 +229,7 @@ export function buildDownloadTags(
 }
 
 /**
- * music-metadata 的通用标签补丁，用于 MP3 以外的全部容器（FLAC、M4A、Ogg、Opus、WAV、AAC 等）。
+ * music-metadata 的通用标签补丁，用于全部容器（MP3、FLAC、M4A、Ogg、Opus、WAV、AAC 等）。
  *
  * 对缺失的可选字段和 track.of 显式传 null：在未开启 replaceId3 的容器（如 FLAC / M4A / Ogg）中，
  * undefined 表示保留源站旧值、null 才表示清除，避免源站脏封面、旧歌词或旧总轨数混入成品文件。
@@ -305,7 +305,7 @@ export function detectAudioExtensionFromMetadata(
 
 /**
  * 为下载完成的音频文件写入统一标签：
- * - MP3：走 id3Writer（ID3v2.3 UTF-16 + ID3v1.1 GBK，并剥离源站旧 ID3 / APEv2）；
+ * - MP3：走 id3Writer（music-metadata ID3v2.3 + ID3v1.1 GBK，并剥离源站旧 ID3 / APEv2）；
  * - AAC / WAV：走 music-metadata ID3v2（UTF-16 + replaceId3），遇真实容器不符时自动降级重试；
  * - FLAC / M4A / Ogg / Opus 等其余容器：统一走 music-metadata（FLAC 自动剥离非法前导 ID3）。
  */
@@ -315,12 +315,12 @@ export async function writeDownloadTags(
   tags: DownloadTags
 ): Promise<void> {
   const format = fileFormat.toLowerCase();
+  const patch = toTagPatch(tags);
   if (format === '.mp3') {
-    await writeMp3Tags(filePath, tags);
+    await writeMp3Tags(filePath, tags, patch);
     return;
   }
 
-  const patch = toTagPatch(tags);
   if (ID3_EXTS.has(format)) {
     try {
       await mm.updateFile(filePath, patch, ID3_WRITE_OPTIONS);
