@@ -92,6 +92,18 @@ export const useLocalMusicStore = defineStore(
       return db;
     }
 
+    async function getFilePaths(ids: string[]) {
+      const localDB = await getDB();
+      const paths = new Map<string, string>();
+      await Promise.all(
+        ids.map(async (id) => {
+          const entry = await localDB.getData(LOCAL_MUSIC_STORE, id);
+          if (entry?.filePath) paths.set(id, entry.filePath);
+        })
+      );
+      return paths;
+    }
+
     // ==================== 动作 ====================
 
     /**
@@ -354,6 +366,7 @@ export const useLocalMusicStore = defineStore(
       scanProgress,
 
       // 动作
+      getFilePaths,
       addFolder,
       removeFolder,
       scanFolders,
