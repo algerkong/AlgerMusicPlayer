@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import iconv from 'iconv-lite';
+import * as mm from 'music-metadata';
+import { buffer } from 'stream/consumers';
 import { pipeline } from 'stream/promises';
 
 import type { DownloadTags } from './downloadMetadata';
@@ -7,18 +9,16 @@ import type { DownloadTags } from './downloadMetadata';
 /**
  * MP3 标签写入：ID3v2.3（UTF-16）+ ID3v1.1（GBK）。
  *
- * 不用 music-metadata 写 MP3：它目前只产出 ID3v2.4 且不写 ID3v1，
- * 酷狗、部分车机和旧版 Windows 播放器存在 ID3v2.4 兼容风险（#793）。
- * ID3v2.3 + UTF-16 是各家播放器、Windows 资源管理器和车机都认的写法；
- * 文件尾再补一份 ID3v1（GBK），照顾只读 ID3v1 的播放器。
- * 同时剥离源站残留的 ID3v2 / ID3v1 / APEv2 标签，避免旧标签覆盖新元数据。
+ * ID3v2.3 由 music-metadata 写入：它与 UTF-16 是各家播放器、Windows 资源管理器和车机都认的写法，
+ * 而酷狗、部分车机和旧版 Windows 播放器存在 ID3v2.4 兼容风险（#793）。
+ * music-metadata 不写 ID3v1，所以文件尾由这里再补一份（GBK），照顾只读 ID3v1 的播放器。
+ * 写入前先剥离源站残留的 ID3v2 / ID3v1 / APEv2 标签，避免旧标签覆盖新元数据，
+ * 源站标签损坏或不规范时也不影响写入。
  */
 
 const ID3V2_HEADER_SIZE = 10;
 const ID3V2_FOOTER_SIZE = 10;
 const ID3V2_FLAG_FOOTER = 0x10;
-/** ID3v2 头部的长度字段是 28 位 syncsafe 整数 */
-const ID3V2_MAX_BODY_SIZE = 0x0fffffff;
 const ID3V1_SIZE = 128;
 const ID3V1_TEXT_SIZE = 30;
 const ID3V1_GENRE_NONE = 0xff;
@@ -27,90 +27,14 @@ const APE_PREAMBLE = 'APETAGEX';
 const APE_FLAG_HAS_HEADER = 0x80000000;
 const APE_FLAG_IS_HEADER = 0x20000000;
 
-const ENCODING_LATIN1 = 0x00;
-const ENCODING_UTF16 = 0x01;
-const UTF16LE_BOM = Buffer.from([0xff, 0xfe]);
-const PICTURE_TYPE_FRONT_COVER = 0x03;
-/** USLT 的 ISO-639-2 语言代码，沿用旧版写入的值 */
-const LYRICS_LANGUAGE = 'chi';
+/**
+ * 空的 ID3v2.3 标签，放在音频前面交给 music-metadata 填充。
+ * 有了它，标签与首个 MPEG 帧之间的填充字节会原样保留。
+ */
+const EMPTY_ID3V2_TAG = Buffer.from([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]);
 
 function stripNul(text: string): string {
   return text.replace(/\0/g, '');
-}
-
-function encodeUtf16(text: string): Buffer {
-  return Buffer.concat([UTF16LE_BOM, Buffer.from(stripNul(text), 'utf16le')]);
-}
-
-function buildFrame(id: string, parts: Buffer[]): Buffer {
-  const header = Buffer.alloc(10);
-  header.write(id, 0, 4, 'latin1');
-  // ID3v2.3 的帧长度是普通 32 位整数，不是 syncsafe
-  header.writeUInt32BE(
-    parts.reduce((size, part) => size + part.length, 0),
-    4
-  );
-  return Buffer.concat([header, ...parts]);
-}
-
-function buildTextFrame(id: string, text: string | undefined): Buffer[] {
-  const cleaned = text ? stripNul(text) : '';
-  return cleaned ? [buildFrame(id, [Buffer.of(ENCODING_UTF16), encodeUtf16(cleaned)])] : [];
-}
-
-/**
- * 生成完整的 ID3v2.3 标签。文本帧排在前面，体积大的封面放最后。
- */
-export function buildId3v2Tag(tags: DownloadTags): Buffer {
-  const frames = [
-    ...buildTextFrame('TIT2', tags.title),
-    ...buildTextFrame('TPE1', tags.artist),
-    ...buildTextFrame('TPE2', tags.artist),
-    ...buildTextFrame('TALB', tags.album),
-    ...buildTextFrame('TRCK', tags.track ? String(tags.track) : undefined),
-    ...buildTextFrame('TYER', tags.year)
-  ];
-
-  const lyrics = tags.lyrics ? stripNul(tags.lyrics) : '';
-  if (lyrics) {
-    frames.push(
-      buildFrame('USLT', [
-        Buffer.of(ENCODING_UTF16),
-        Buffer.from(LYRICS_LANGUAGE, 'latin1'),
-        // 空的内容描述 + UTF-16 终止符
-        UTF16LE_BOM,
-        Buffer.alloc(2),
-        encodeUtf16(lyrics)
-      ])
-    );
-  }
-
-  if (tags.cover && tags.cover.data.length > 0) {
-    frames.push(
-      buildFrame('APIC', [
-        Buffer.of(ENCODING_LATIN1),
-        Buffer.from(tags.cover.mime, 'latin1'),
-        // MIME 终止符、图片类型、空描述的终止符
-        Buffer.of(0x00, PICTURE_TYPE_FRONT_COVER, 0x00),
-        tags.cover.data
-      ])
-    );
-  }
-
-  const bodySize = frames.reduce((size, frame) => size + frame.length, 0);
-  if (bodySize > ID3V2_MAX_BODY_SIZE) {
-    throw new Error(`ID3v2 tag too large: ${bodySize} bytes`);
-  }
-
-  const header = Buffer.alloc(ID3V2_HEADER_SIZE);
-  header.write('ID3', 0, 3, 'latin1');
-  header[3] = 0x03; // 版本 2.3.0，标志位全 0
-  header[6] = (bodySize >>> 21) & 0x7f;
-  header[7] = (bodySize >>> 14) & 0x7f;
-  header[8] = (bodySize >>> 7) & 0x7f;
-  header[9] = bodySize & 0x7f;
-
-  return Buffer.concat([header, ...frames]);
 }
 
 /**
@@ -193,25 +117,101 @@ async function tryStripTrailingApe(
 }
 
 /**
- * 找出音频数据的范围：跳过文件头的 ID3v2 标签（可能有多个）和文件尾的 APEv2 / ID3v1 标签。
+ * 若 offset 处是 ID3v2 标签，返回其结束位置，否则返回 null。
  */
-async function locateAudio(file: fs.promises.FileHandle): Promise<{ start: number; end: number }> {
-  const { size } = await file.stat();
+async function getId3v2End(file: fs.promises.FileHandle, offset: number): Promise<number | null> {
   const header = Buffer.alloc(ID3V2_HEADER_SIZE);
+  const { bytesRead } = await file.read(header, 0, ID3V2_HEADER_SIZE, offset);
+  if (bytesRead < ID3V2_HEADER_SIZE || header.toString('latin1', 0, 3) !== 'ID3') return null;
+
+  const bodySize =
+    ((header[6] & 0x7f) << 21) |
+    ((header[7] & 0x7f) << 14) |
+    ((header[8] & 0x7f) << 7) |
+    (header[9] & 0x7f);
+  // 只有 ID3v2.4 才定义了 0x10 footer 标志位，ID3v2.3 的保留位不能多跳 10 字节
+  const bodyEnd = offset + ID3V2_HEADER_SIZE + bodySize;
+  if (header[3] < 4 || (header[5] & ID3V2_FLAG_FOOTER) === 0) return bodyEnd;
+  // 声明了 footer 却没有写入时，多跳 10 字节会丢掉音频
+  const footer = Buffer.alloc(3);
+  await file.read(footer, 0, 3, bodyEnd);
+  return footer.toString('latin1') === '3DI' ? bodyEnd + ID3V2_FOOTER_SIZE : bodyEnd;
+}
+
+/**
+ * 返回 offset 起第一个非零字节的位置；其后全为零时返回文件末尾。
+ */
+async function skipZeroPadding(file: fs.promises.FileHandle, offset: number): Promise<number> {
+  const chunk = Buffer.alloc(64 * 1024);
+  let position = offset;
+  for (;;) {
+    const { bytesRead } = await file.read(chunk, 0, chunk.length, position);
+    if (bytesRead === 0) return position;
+    const index = chunk.subarray(0, bytesRead).findIndex((byte) => byte !== 0);
+    if (index !== -1) return position + index;
+    position += bytesRead;
+  }
+}
+
+/**
+ * ID3v2 的长度字段是 syncsafe 整数，每个字节的最高位必须为 0。
+ */
+async function hasValidId3v2Size(file: fs.promises.FileHandle, offset: number): Promise<boolean> {
+  const size = Buffer.alloc(4);
+  const { bytesRead } = await file.read(size, 0, 4, offset + 6);
+  return bytesRead === 4 && size.every((byte) => byte < 0x80);
+}
+
+/**
+ * offset 处是否为 MPEG / ADTS 帧同步字。
+ */
+async function isFrameSync(file: fs.promises.FileHandle, offset: number): Promise<boolean> {
+  const sync = Buffer.alloc(2);
+  const { bytesRead } = await file.read(sync, 0, 2, offset);
+  return bytesRead === 2 && sync[0] === 0xff && (sync[1] & 0xe0) === 0xe0;
+}
+
+/**
+ * offset 处是否为完整 MP4 box：长度必须容纳头部且不超过文件范围，类型为可打印 4CC。
+ * 不能仅凭类型判断，短零填充之后的 MPEG 帧数据也可能恰好是可打印字符。
+ */
+async function isMp4Box(
+  file: fs.promises.FileHandle,
+  offset: number,
+  end: number
+): Promise<boolean> {
+  const header = Buffer.alloc(8);
+  const { bytesRead } = await file.read(header, 0, header.length, offset);
+  if (bytesRead !== header.length) return false;
+  const size = header.readUInt32BE(0);
+  return (
+    size >= header.length &&
+    size <= end - offset &&
+    header.subarray(4).every((byte) => byte >= 0x20 && byte < 0x7f)
+  );
+}
+
+/**
+ * 找出音频数据的范围：跳过文件头的 ID3v2 标签（可能有多个）和文件尾的 APEv2 / ID3v1 标签。
+ * 标签之前可能有填充的零字节，随标签一起剥离；最后一个标签之后的填充属于音频部分，原样保留，
+ * paddingEnd 是这段填充的结束位置。
+ */
+async function locateAudio(
+  file: fs.promises.FileHandle
+): Promise<{ start: number; paddingEnd: number; end: number }> {
+  const { size } = await file.stat();
 
   let start = 0;
-  while (start + ID3V2_HEADER_SIZE <= size) {
-    await file.read(header, 0, ID3V2_HEADER_SIZE, start);
-    if (header.toString('latin1', 0, 3) !== 'ID3') break;
-    const bodySize =
-      ((header[6] & 0x7f) << 21) |
-      ((header[7] & 0x7f) << 14) |
-      ((header[8] & 0x7f) << 7) |
-      (header[9] & 0x7f);
-    // 只有 ID3v2.4 才定义了 0x10 footer 标志位，ID3v2.3 的保留位不能多跳 10 字节
-    const footerSize =
-      header[3] >= 4 && (header[5] & ID3V2_FLAG_FOOTER) !== 0 ? ID3V2_FOOTER_SIZE : 0;
-    start += ID3V2_HEADER_SIZE + bodySize + footerSize;
+  let paddingEnd = 0;
+  while (start <= size) {
+    paddingEnd = await skipZeroPadding(file, start);
+    const tagEnd = await getId3v2End(file, paddingEnd);
+    if (tagEnd === null) break;
+    // 填充之后的标签头若已损坏，长度不可信，按它跳过会丢掉音频
+    if (paddingEnd > start && (tagEnd > size || !(await hasValidId3v2Size(file, paddingEnd)))) {
+      break;
+    }
+    start = tagEnd;
   }
   // 标签长度超出文件说明文件已损坏或不完整，不能按这个偏移去截音频
   if (start > size) throw new Error('ID3v2 tag exceeds file size');
@@ -235,35 +235,101 @@ async function locateAudio(file: fs.promises.FileHandle): Promise<{ start: numbe
     break;
   }
 
-  return { start, end };
+  return { start, paddingEnd: Math.min(paddingEnd, end), end };
+}
+
+/**
+ * ID3v2.3 的年份固定为四位数字：不足四位补零，超出范围则不写，避免整个写入失败。
+ */
+function toId3v23Year(year: string | undefined): string | null {
+  return year && /^\d{1,4}$/.test(year) ? year.padStart(4, '0') : null;
+}
+
+/**
+ * 把 header 和源文件的 [start, end) 写入 targetPath。
+ */
+async function writeWithHeader(
+  source: fs.promises.FileHandle,
+  header: Buffer,
+  start: number,
+  end: number,
+  targetPath: string
+): Promise<void> {
+  await pipeline(async function* () {
+    yield header;
+    if (end > start) {
+      yield* source.createReadStream({ start, end: end - 1, autoClose: false });
+    }
+  }, fs.createWriteStream(targetPath));
+}
+
+/**
+ * 读取文件头的 ID3v2 标签。
+ */
+async function readId3v2Tag(filePath: string): Promise<Buffer> {
+  const file = await fs.promises.open(filePath, 'r');
+  try {
+    const tagEnd = await getId3v2End(file, 0);
+    if (tagEnd === null) throw new Error('Missing ID3v2 tag');
+    const tag = await buffer(
+      file.createReadStream({ start: 0, end: tagEnd - 1, autoClose: false })
+    );
+    if (tag.length !== tagEnd) throw new Error('Truncated ID3v2 tag');
+    return tag;
+  } finally {
+    await file.close();
+  }
 }
 
 /**
  * 用新标签替换 MP3 文件里原有的 ID3v2 / ID3v1 / APEv2 标签，音频数据原样保留。
  *
- * 流式写到同目录的暂存文件再改名覆盖，不把整首歌读进内存；
+ * 在同目录的暂存文件上完成全部步骤再改名覆盖，不把整首歌读进内存；
  * 失败时原文件不动。暂存文件以 .tmp 结尾，异常退出后由下载管理器启动时回收。
  */
-export async function writeMp3Tags(filePath: string, tags: DownloadTags): Promise<void> {
-  const id3v2 = buildId3v2Tag(tags);
-  const id3v1 = buildId3v1Tag(tags);
+export async function writeMp3Tags(
+  filePath: string,
+  tags: DownloadTags,
+  patch: Parameters<typeof mm.updateFile>[1]
+): Promise<void> {
   const stagingPath = `${filePath}.id3.tmp`;
 
   try {
     const source = await fs.promises.open(filePath, 'r');
+    let format: string;
     try {
-      const { start, end } = await locateAudio(source);
-      await pipeline(async function* () {
-        yield id3v2;
-        if (end > start) {
-          yield* source.createReadStream({ start, end: end - 1, autoClose: false });
-        }
-        if (id3v1) yield id3v1;
-      }, fs.createWriteStream(stagingPath));
+      const { start, paddingEnd, end } = await locateAudio(source);
+      // 填充之后紧接 MPEG 帧时，先略过填充、写好标签再放回：
+      // 隔着填充时 music-metadata 要连续两帧才认作音频，且只查找 1 MiB；紧跟标签则一帧即可
+      const detachPadding =
+        paddingEnd > start &&
+        (await isFrameSync(source, paddingEnd)) &&
+        !(await isMp4Box(source, start, end));
+      const stagedStart = detachPadding ? paddingEnd : start;
+      await writeWithHeader(source, EMPTY_ID3V2_TAG, stagedStart, end, stagingPath);
+
+      ({ format } = await mm.updateFile(
+        stagingPath,
+        { ...patch, date: toId3v23Year(tags.year) },
+        { id3Version: 3 }
+      ));
+      // 扩展名误判时内容可能是 FLAC 等其他格式，前面的空 ID3v2 标签会留在文件里，不能用它覆盖原文件
+      if (format !== 'mp3' && format !== 'aac') {
+        throw new Error(`Not an MPEG audio file: ${format}`);
+      }
+      // 标签已写好，把先前略过的填充放回标签与音频之间
+      if (detachPadding) {
+        await writeWithHeader(source, await readId3v2Tag(stagingPath), start, end, stagingPath);
+      }
     } finally {
       // 改名前先关句柄：Windows 上覆盖一个仍被打开的文件会失败
       await source.close();
     }
+
+    // ADTS AAC 不补 ID3v1
+    const id3v1 = format === 'mp3' ? buildId3v1Tag(tags) : null;
+    if (id3v1) await fs.promises.appendFile(stagingPath, id3v1);
+
     await fs.promises.rename(stagingPath, filePath);
   } catch (error) {
     await fs.promises.rm(stagingPath, { force: true });
