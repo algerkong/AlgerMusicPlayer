@@ -172,13 +172,23 @@ async function isFrameSync(file: fs.promises.FileHandle, offset: number): Promis
 }
 
 /**
- * offset 处是否为 MP4 box：4 字节长度之后是 4 个可打印 ASCII 字符的类型，如 ftyp、free。
- * 长度以零字节开头，其后的字节可能恰好形似帧同步字。
+ * offset 处是否为完整 MP4 box：长度必须容纳头部且不超过文件范围，类型为可打印 4CC。
+ * 不能仅凭类型判断，短零填充之后的 MPEG 帧数据也可能恰好是可打印字符。
  */
-async function isMp4Box(file: fs.promises.FileHandle, offset: number): Promise<boolean> {
-  const type = Buffer.alloc(4);
-  const { bytesRead } = await file.read(type, 0, 4, offset + 4);
-  return bytesRead === 4 && type.every((byte) => byte >= 0x20 && byte < 0x7f);
+async function isMp4Box(
+  file: fs.promises.FileHandle,
+  offset: number,
+  end: number
+): Promise<boolean> {
+  const header = Buffer.alloc(8);
+  const { bytesRead } = await file.read(header, 0, header.length, offset);
+  if (bytesRead !== header.length) return false;
+  const size = header.readUInt32BE(0);
+  return (
+    size >= header.length &&
+    size <= end - offset &&
+    header.subarray(4).every((byte) => byte >= 0x20 && byte < 0x7f)
+  );
 }
 
 /**
@@ -294,7 +304,7 @@ export async function writeMp3Tags(
       const detachPadding =
         paddingEnd > start &&
         (await isFrameSync(source, paddingEnd)) &&
-        !(await isMp4Box(source, start));
+        !(await isMp4Box(source, start, end));
       const stagedStart = detachPadding ? paddingEnd : start;
       await writeWithHeader(source, EMPTY_ID3V2_TAG, stagedStart, end, stagingPath);
 

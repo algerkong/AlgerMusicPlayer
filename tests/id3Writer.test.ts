@@ -289,6 +289,18 @@ describe('writeDownloadTags for MP3', () => {
   describe.each([
     ['a single MPEG frame', AUDIO.subarray(0, 417)],
     [
+      'a single MPEG frame with printable side information',
+      Buffer.concat([Buffer.from([0xff, 0xfb, 0x40, 0x40]), Buffer.alloc(178, 0x41)])
+    ],
+    [
+      'free-format MPEG audio with printable payload',
+      Buffer.concat(
+        Array.from({ length: 5 }, () =>
+          Buffer.concat([Buffer.from([0xff, 0xfb, 0x00, 0x64]), Buffer.alloc(496, 0x41)])
+        )
+      )
+    ],
+    [
       'free-format MPEG audio',
       Buffer.concat(
         Array.from({ length: 5 }, () =>
@@ -308,6 +320,7 @@ describe('writeDownloadTags for MP3', () => {
         const id3v2Size =
           10 + ((written[6] << 21) | (written[7] << 14) | (written[8] << 7) | written[9]);
         expect(written.subarray(id3v2Size, -128).equals(padded)).toBe(true);
+        expect((await mm.parseFile(file, { duration: false })).common.title).toBe(TAGS.title);
       }
     });
   });
