@@ -92,7 +92,7 @@ export const useLocalMusicStore = defineStore(
       return db;
     }
 
-    async function getFilePaths(ids: string[]) {
+    async function getFilePaths(ids: string[]): Promise<Map<string, string>> {
       const localDB = await getDB();
       const paths = new Map<string, string>();
       await Promise.all(

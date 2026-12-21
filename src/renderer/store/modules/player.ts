@@ -9,11 +9,13 @@
 import { defineStore, storeToRefs } from 'pinia';
 import { computed } from 'vue';
 
+import { playbackRequestManager } from '@/services/playbackRequestManager';
 import { restoreLocalPlayback } from '@/utils/localPlayback';
 
 // 导入所有拆分的子 stores
 import { useFavoriteStore } from './favorite';
 import { useIntelligenceModeStore } from './intelligenceMode';
+import { useLocalMusicStore } from './localMusic';
 import { usePlayerCoreStore } from './playerCore';
 import { cleanupLegacyPlayHistoryStorage, usePlayHistoryStore } from './playHistory';
 import { usePlaylistStore } from './playlist';
@@ -78,11 +80,13 @@ export const usePlayerStore = defineStore('player', () => {
     cleanupLegacyPlayHistoryStorage();
 
     // 先修复旧版队列，再恢复自动播放和预加载。
-    await restoreLocalPlayback(playerCore, playlist, usePlayHistoryStore(), async (ids) => {
-      const { useLocalMusicStore } = await import('./localMusic');
-      const library = useLocalMusicStore();
-      return library.getFilePaths(ids);
-    });
+    await restoreLocalPlayback(
+      playerCore,
+      playlist,
+      usePlayHistoryStore(),
+      (ids) => useLocalMusicStore().getFilePaths(ids),
+      () => playbackRequestManager.getGeneration()
+    );
 
     const { initializePlayState: initPlayState } = await import('@/services/playbackController');
     await initPlayState();

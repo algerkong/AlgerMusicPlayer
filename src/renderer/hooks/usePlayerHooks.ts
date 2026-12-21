@@ -7,8 +7,10 @@ import { useMusicSourceRegistry } from '@/services/musicSource/registry';
 import { resolveSong } from '@/services/musicSource/resolver';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
 import { useSettingsStore } from '@/store';
+import { useLocalMusicStore } from '@/store/modules/localMusic';
 import type { ILyric, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
+import { needsLocalPlaybackPath, restoreLocalPlaybackTrack } from '@/utils/localPlayback';
 import { alignLyricTranslations, parsePlayerLyrics } from '@/utils/lyricUtils';
 
 const { message } = createDiscreteApi(['message']);
@@ -259,7 +261,7 @@ export const useLyrics = () => {
  * 获取歌曲详情（优化版 - 只获取URL，背景色在播放后异步获取）
  */
 export const useSongDetail = () => {
-  const getSongDetail = async (playMusic: SongResult, requestId?: string) => {
+  const getSongDetail = async (playMusic: SongResult, requestId?: string): Promise<SongResult> => {
     // 验证请求
     if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
       console.log(`[getSongDetail] 请求已失效: ${requestId}`);
@@ -275,6 +277,11 @@ export const useSongDetail = () => {
     }
 
     try {
+      // 用户可能在启动迁移查库期间播放旧条目，不能让捕获的旧对象走网络解析。
+      if (needsLocalPlaybackPath(playMusic)) {
+        const paths = await useLocalMusicStore().getFilePaths([playMusic.id]);
+        playMusic = restoreLocalPlaybackTrack(playMusic, paths);
+      }
       const playMusicUrl =
         playMusic.playMusicUrl || (await getSongUrl(playMusic.id, playMusic, false, requestId));
 
