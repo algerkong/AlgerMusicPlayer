@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { loadLrc } from '@/hooks/usePlayerHooks';
+import { loadLrc, useSongDetail } from '@/hooks/usePlayerHooks';
+import type { SongResult } from '@/types/music';
 
 const mocks = vi.hoisted(() => ({
   isElectron: false,
   getMusicLrc: vi.fn(),
   getEmbeddedLyrics: vi.fn(),
+  getFilePaths: vi.fn(),
   invoke: vi.fn()
 }));
 
@@ -15,6 +17,9 @@ vi.mock('@/api/music', () => ({ getMusicLrc: mocks.getMusicLrc }));
 vi.mock('@/services/musicSource/registry', () => ({ useMusicSourceRegistry: vi.fn() }));
 vi.mock('@/services/musicSource/resolver', () => ({ resolveSong: vi.fn() }));
 vi.mock('@/store', () => ({ useSettingsStore: vi.fn() }));
+vi.mock('@/store/modules/localMusic', () => ({
+  useLocalMusicStore: () => ({ getFilePaths: mocks.getFilePaths })
+}));
 vi.mock('@/utils', () => ({
   get isElectron() {
     return mocks.isElectron;
@@ -25,6 +30,7 @@ beforeEach(() => {
   mocks.isElectron = false;
   mocks.invoke.mockResolvedValue(undefined);
   mocks.getEmbeddedLyrics.mockResolvedValue(null);
+  mocks.getFilePaths.mockResolvedValue(new Map());
   mocks.getMusicLrc.mockImplementation(async (id: number) => ({
     data: { lrc: { lyric: `[00:01.00]Lyrics ${id}` } }
   }));
@@ -199,5 +205,55 @@ describe('preloaded lyrics', () => {
     const result = await loadLrc(6108);
     expect(result.lrcArray.map((line) => line.trText)).toEqual(['译文一', '译文二']);
     expect(result.lrcTimeArray).toEqual([-1, -1]);
+  });
+});
+
+const legacyLocalSong = (playMusicUrl?: string): SongResult =>
+  ({
+    id: 'abc',
+    name: 'Local song',
+    source: 'netease',
+    ar: [{ id: 0, name: 'Artist' }],
+    playMusicUrl
+  }) as SongResult;
+
+describe('legacy local playback URLs', () => {
+  it.each([undefined, 'https://example.com/wrong-version.mp3'])(
+    'uses the library path instead of a legacy URL %s',
+    async (url) => {
+      mocks.getFilePaths.mockResolvedValue(new Map([['abc', 'C:\\Music\\song #1.flac']]));
+
+      const result = await useSongDetail().getSongDetail(legacyLocalSong(url));
+
+      expect(result.playMusicUrl).toBe('local:///C%3A/Music/song%20%231.flac');
+      expect(result.id).toBe('abc');
+    }
+  );
+
+  it('keeps an unmatched legacy URL unchanged', async () => {
+    const url = 'https://example.com/unmatched.mp3';
+    const result = await useSongDetail().getSongDetail(legacyLocalSong(url));
+
+    expect(result.playMusicUrl).toBe(url);
+  });
+
+  it.each([
+    { ...legacyLocalSong('https://example.com/online.mp3'), id: 123 },
+    { ...legacyLocalSong('https://example.com/online.mp3'), ar: [{ id: 42, name: 'Artist' }] },
+    { ...legacyLocalSong('https://example.com/podcast.mp3'), isPodcast: true },
+    legacyLocalSong('local:////Cache/song.mp3')
+  ])('does not rewrite online, podcast or cached audio URLs ($playMusicUrl)', async (song) => {
+    const result = await useSongDetail().getSongDetail(song as SongResult);
+
+    expect(result.playMusicUrl).toBe(song.playMusicUrl);
+    expect(mocks.getFilePaths).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back to an unrelated online URL when the library lookup fails', async () => {
+    mocks.getFilePaths.mockRejectedValueOnce(new Error('Database unavailable'));
+
+    await expect(
+      useSongDetail().getSongDetail(legacyLocalSong('https://example.com/wrong-version.mp3'))
+    ).rejects.toThrow('Database unavailable');
   });
 });
