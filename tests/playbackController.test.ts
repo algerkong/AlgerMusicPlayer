@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   getSongDetail: vi.fn(),
   clearMusicCache: vi.fn(),
   setConfig: vi.fn(),
+  clearConfig: vi.fn(),
   updateSong: vi.fn(),
   dispatchEvent: vi.fn()
 }));
@@ -42,7 +43,11 @@ vi.mock('@/hooks/usePlayerHooks', () => ({
 }));
 vi.mock('@/services/audioService', () => ({ audioService: mocks.audio }));
 vi.mock('@/services/SongSourceConfigManager', () => ({
-  SongSourceConfigManager: { setConfig: mocks.setConfig, clearTriedSources: vi.fn() }
+  SongSourceConfigManager: {
+    setConfig: mocks.setConfig,
+    clearConfig: mocks.clearConfig,
+    clearTriedSources: vi.fn()
+  }
 }));
 vi.mock('@/store/modules/playlist', () => ({
   usePlaylistStore: () => ({ playList: [], updateSong: mocks.updateSong })
@@ -138,6 +143,74 @@ describe('playback recovery ownership (#769)', () => {
     expect(mocks.parse.mock.calls[0][0]).toBe(1);
   });
 
+  it('does not save a source that fails to resolve (#812)', async () => {
+    mocks.parse.mockResolvedValueOnce({ data: { code: 404 } });
+
+    expect(await controller.reparseCurrentSong('migu')).toBe(false);
+    expect(mocks.setConfig).not.toHaveBeenCalled();
+  });
+
+  it('keeps the saved source when the resolver throws', async () => {
+    mocks.parse.mockRejectedValueOnce(new Error('Offline'));
+
+    expect(await controller.reparseCurrentSong('kugou')).toBe(false);
+    expect(mocks.setConfig).not.toHaveBeenCalled();
+  });
+
+  it('tries the requested source without committing it until playback succeeds', async () => {
+    const playing = deferred<typeof mocks.sound>();
+    mocks.audio.play.mockReturnValueOnce(playing.promise);
+    const pending = controller.reparseCurrentSong('migu', true);
+    await vi.waitFor(() => expect(mocks.audio.play).toHaveBeenCalledTimes(1));
+
+    expect(mocks.setConfig).not.toHaveBeenCalled();
+    expect(mocks.parse).toHaveBeenCalledWith(1, expect.objectContaining({ id: 1 }), 'migu');
+    playing.resolve(mocks.sound);
+    expect(await pending).toBe(true);
+    expect(mocks.setConfig).toHaveBeenCalledExactlyOnceWith(1, ['migu'], 'auto');
+  });
+
+  it('does not switch the next song if the user skips while clearing the cache', async () => {
+    const cleared = deferred<void>();
+    mocks.clearMusicCache.mockReturnValueOnce(cleared.promise);
+    const pending = controller.reparseCurrentSong('migu');
+    await vi.waitFor(() => expect(mocks.clearMusicCache).toHaveBeenCalledWith(1));
+    await controller.playTrack(makeSong(2));
+    cleared.resolve();
+
+    expect(await pending).toBe(false);
+    expect(mocks.parse).not.toHaveBeenCalled();
+    expect(mocks.setConfig).not.toHaveBeenCalled();
+  });
+
+  it('retries playback with the pending source, not the saved one', async () => {
+    mocks.audio.play.mockRejectedValueOnce(new Error('Cannot decode audio'));
+    mocks.parse
+      .mockResolvedValueOnce({ data: { data: { url: 'https://example.com/bad.mp3' } } })
+      .mockResolvedValueOnce({ data: { data: { url: 'https://example.com/good.mp3' } } });
+
+    expect(await controller.reparseCurrentSong('kugou')).toBe(true);
+    expect(mocks.parse.mock.calls.map((call) => call[2])).toEqual(['kugou', 'kugou']);
+    expect(mocks.core.playMusic.playMusicUrl).toBe('https://example.com/good.mp3');
+    expect(mocks.updateSong).toHaveBeenCalledWith(
+      expect.objectContaining({ playMusicUrl: 'https://example.com/good.mp3' })
+    );
+    expect(mocks.setConfig).toHaveBeenCalledExactlyOnceWith(1, ['kugou'], 'manual');
+  });
+
+  it('does not restore the pending source after the user clears it', async () => {
+    const playing = deferred<typeof mocks.sound>();
+    mocks.audio.play.mockReturnValueOnce(playing.promise);
+    const pending = controller.reparseCurrentSong('migu');
+    await vi.waitFor(() => expect(mocks.audio.play).toHaveBeenCalledTimes(1));
+    controller.clearSongSource(1);
+    playing.resolve(mocks.sound);
+
+    expect(await pending).toBe(false);
+    expect(mocks.clearConfig).toHaveBeenCalledWith(1);
+    expect(mocks.setConfig).not.toHaveBeenCalled();
+  });
+
   it('does not stop current audio when an obsolete load eventually resolves', async () => {
     const firstLoad = deferred<typeof mocks.sound>();
     mocks.audio.play.mockImplementationOnce(() => firstLoad.promise);
@@ -176,6 +249,7 @@ describe('playback recovery ownership (#769)', () => {
     parsing.resolve({ data: { data: { url: 'https://example.com/stale.mp3' } } });
 
     expect(await reparsing).toBe(false);
+    expect(mocks.setConfig).not.toHaveBeenCalled();
     expect(mocks.audio.play).toHaveBeenCalledTimes(1);
     expect(mocks.updateSong).not.toHaveBeenCalled();
     expect(mocks.core.playMusic.id).toBe(local.id);
@@ -193,9 +267,11 @@ describe('playback recovery ownership (#769)', () => {
     first.resolve({ data: { data: { url: 'https://example.com/obsolete.mp3' } } });
     expect(await firstReparse).toBe(false);
     expect(mocks.audio.play).not.toHaveBeenCalled();
+    expect(mocks.setConfig).not.toHaveBeenCalled();
 
     second.resolve({ data: { data: { url: 'https://example.com/latest.mp3' } } });
     expect(await secondReparse).toBe(true);
+    expect(mocks.setConfig).toHaveBeenCalledExactlyOnceWith(1, ['kugou'], 'manual');
     expect(mocks.core.playMusic.playMusicUrl).toBe('https://example.com/latest.mp3');
   });
 
@@ -241,6 +317,7 @@ describe('playback recovery ownership (#769)', () => {
 
     expect(await controller.reparseCurrentSong('migu')).toBe(false);
     expect(mocks.updateSong).not.toHaveBeenCalled();
+    expect(mocks.setConfig).not.toHaveBeenCalled();
   });
 
   it('does not start audio after the user pauses during URL resolution', async () => {
