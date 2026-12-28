@@ -149,6 +149,7 @@ type PlaybackOptions = {
   startTime?: number;
   recovery?: boolean;
   recordHistory?: boolean;
+  resolveRetryUrl?: () => Promise<string | undefined>;
 };
 
 export const playTrack = async (
@@ -201,6 +202,12 @@ export const playTrack = async (
   for (let attempt = 0; attempt < 2; attempt++) {
     let audioUrl: string | undefined;
     try {
+      // 切源时尚未保存新配置，不能让重试回退到旧音源并误报成功。
+      if (attempt > 0 && options.resolveRetryUrl) {
+        candidate.playMusicUrl = await options.resolveRetryUrl();
+        if (gen !== getCurrentGeneration()) return false;
+        if (!candidate.playMusicUrl) throw new Error('歌曲没有播放URL');
+      }
       const song = await getSongDetail(candidate, requestId);
       if (gen !== getCurrentGeneration()) return false;
       if (!song.playMusicUrl) throw new Error('歌曲没有播放URL');
@@ -309,6 +316,12 @@ export const resumeCurrentSong = async (): Promise<boolean> => {
   }
 };
 
+export const clearSongSource = (songId: SongResult['id']): void => {
+  // 清除操作也会使正在进行的切源失效。
+  reparseGeneration++;
+  SongSourceConfigManager.clearConfig(songId);
+};
+
 /**
  * 使用指定音源重新解析当前歌曲
  *
@@ -336,8 +349,8 @@ export const reparseCurrentSong = async (
     const numericId = Number(currentSong.id);
     if (!Number.isSafeInteger(numericId) || numericId <= 0) return false;
 
-    // 使用 SongSourceConfigManager 保存配置
-    SongSourceConfigManager.setConfig(currentSong.id, [sourcePlatform], isAuto ? 'auto' : 'manual');
+    await clearParsedUrlCache(numericId);
+    if (gen !== getCurrentGeneration() || reparseGen !== reparseGeneration) return false;
 
     const currentSound = audioService.getCurrentSound();
     const startTime = currentSound?.currentTime ?? 0;
@@ -347,12 +360,14 @@ export const reparseCurrentSong = async (
 
     console.log(`[playbackController] 使用音源 ${sourcePlatform} 重新解析歌曲 ${numericId}`);
 
-    const songData = cloneDeep(currentSong);
-    const res = await getParsingMusicUrl(numericId, songData);
+    const resolveUrl = async () => {
+      const res = await getParsingMusicUrl(numericId, cloneDeep(currentSong), sourcePlatform);
+      return res.data.data?.url;
+    };
+    const newUrl = await resolveUrl();
     if (gen !== getCurrentGeneration() || reparseGen !== reparseGeneration) return false;
 
-    if (res && res.data && res.data.data && res.data.data.url) {
-      const newUrl = res.data.data.url;
+    if (newUrl) {
       console.log(`[playbackController] 解析成功，获取新URL: ${newUrl.substring(0, 50)}...`);
 
       const updatedMusic: SongResult = {
@@ -361,15 +376,22 @@ export const reparseCurrentSong = async (
         expiredAt: Date.now() + 1800000
       };
 
-      const playback = playTrack(updatedMusic, true, { startTime, recordHistory: false });
+      const playback = playTrack(updatedMusic, true, {
+        startTime,
+        recordHistory: false,
+        resolveRetryUrl: resolveUrl
+      });
       const playbackGeneration = getCurrentGeneration();
       const success = await playback;
       if (!success || playbackGeneration !== getCurrentGeneration()) return false;
 
       // 更新播放列表中的歌曲信息
       const playlistStore = await getPlaylistStore();
-      if (playbackGeneration !== getCurrentGeneration()) return false;
-      playlistStore.updateSong(updatedMusic);
+      if (playbackGeneration !== getCurrentGeneration() || reparseGen !== reparseGeneration) {
+        return false;
+      }
+      playlistStore.updateSong({ ...updatedMusic, playMusicUrl: playerCore.playMusic.playMusicUrl });
+      SongSourceConfigManager.setConfig(currentSong.id, [sourcePlatform], isAuto ? 'auto' : 'manual');
 
       return true;
     } else {

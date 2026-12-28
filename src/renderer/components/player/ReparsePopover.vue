@@ -98,8 +98,7 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { playMusic } from '@/hooks/MusicHook';
-import { MusicResolveCache } from '@/services/musicSource/cache';
-import { reparseCurrentSong } from '@/services/playbackController';
+import { clearSongSource, reparseCurrentSong } from '@/services/playbackController';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import type { Platform } from '@/types/music';
 import { type MusicSourceGroup, useMusicSources } from '@/utils/musicSourceConfig';
@@ -171,7 +170,7 @@ const initSelectedSources = () => {
 
 // 清除自定义音源
 const clearCustomSource = () => {
-  SongSourceConfigManager.clearConfig(playMusic.value.id);
+  clearSongSource(playMusic.value.id);
   selectedSourceId.value = null;
 };
 
@@ -188,15 +187,12 @@ const directReparseMusic = async (source: ReparseSourceItem) => {
     isReparsing.value = true;
     currentReparsingId.value = source.id;
 
-    const songId = Number(playMusic.value.id);
-    await MusicResolveCache.clearMusicCache(songId);
-
-    selectedSourceId.value = source.id;
-    SongSourceConfigManager.setConfig(songId, [source.platform], 'manual');
-
+    const songId = playMusic.value.id;
     const success = await reparseCurrentSong(source.platform, false);
+    if (songId !== playMusic.value.id) return;
 
     if (success) {
+      initSelectedSources();
       message.success(t('player.reparse.success'));
     } else {
       message.error(t('player.reparse.failed'));

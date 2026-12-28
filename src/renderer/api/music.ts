@@ -2,7 +2,7 @@ import { musicDB } from '@/services/musicDB';
 import { resolveSong } from '@/services/musicSource/resolver';
 import { useSettingsStore, useUserStore } from '@/store';
 import type { ILyric } from '@/types/lyric';
-import type { SongResult } from '@/types/music';
+import type { Platform, SongResult } from '@/types/music';
 import request from '@/utils/request';
 
 type MusicParseResult = {
@@ -105,14 +105,16 @@ export const getMusicLrc = async (id: number): Promise<{ data: ILyric }> => {
  * 获取解析后的音乐URL（兼容薄包装：内部走统一解析器）
  * @param id 歌曲ID
  * @param data 歌曲数据
+ * @param source 本次尝试的音源，不修改歌曲已保存的配置
  * @returns 解析结果（旧 MusicParseResult 形状）
  */
 export const getParsingMusicUrl = async (
   _id: number,
-  data: SongResult
+  data: SongResult,
+  source?: Platform
 ): Promise<MusicParseResult> => {
-  const result = await resolveSong(data);
-  if (!result) {
+  const result = await resolveSong(data, source ? { sourceKeys: [source], force: true } : undefined);
+  if (!result || (source && result.providerKey !== source)) {
     return { data: { code: 404, message: '所有解析方式都失败了', data: undefined } };
   }
   return {
