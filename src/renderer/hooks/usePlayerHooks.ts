@@ -11,7 +11,8 @@ import { useLocalMusicStore } from '@/store/modules/localMusic';
 import type { ILyric, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { needsLocalPlaybackPath, restoreLocalPlaybackTrack } from '@/utils/localPlayback';
-import { alignLyricTranslations, parsePlayerLyrics } from '@/utils/lyricUtils';
+
+import { alignLyricTranslations, parsePlayerLyrics } from '../../shared/lyricUtils';
 
 const { message } = createDiscreteApi(['message']);
 

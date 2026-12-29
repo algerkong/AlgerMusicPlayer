@@ -15,6 +15,7 @@ import type {
   DownloadTask,
   DownloadTaskState
 } from '../../shared/download';
+import { mergeLrcWithTranslation } from '../../shared/lyricUtils';
 import { parsePluginMediaUrl } from '../../shared/musicSourcePlugin';
 import { getStore } from './config';
 import {
@@ -33,48 +34,6 @@ function sanitizeFilename(filename: string): string {
     .replace(/[<>:"/\\|?*]/g, '_')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-function parseLyrics(lyricsText: string): Map<string, string> {
-  const lyricMap = new Map<string, string>();
-  const lines = lyricsText.split('\n');
-
-  for (const line of lines) {
-    const timeTagMatches = line.match(/\[\d{2}:\d{2}(\.\d{1,3})?\]/g);
-    if (!timeTagMatches) continue;
-
-    const content = line.replace(/\[\d{2}:\d{2}(\.\d{1,3})?\]/g, '').trim();
-    if (!content) continue;
-
-    for (const timeTag of timeTagMatches) {
-      lyricMap.set(timeTag, content);
-    }
-  }
-
-  return lyricMap;
-}
-
-function mergeLyrics(
-  originalLyrics: Map<string, string>,
-  translatedLyrics: Map<string, string>
-): string {
-  const mergedLines: string[] = [];
-
-  for (const [timeTag, originalContent] of originalLyrics.entries()) {
-    const translatedContent = translatedLyrics.get(timeTag);
-    mergedLines.push(`${timeTag}${originalContent}`);
-    if (translatedContent) {
-      mergedLines.push(`${timeTag}${translatedContent}`);
-    }
-  }
-
-  mergedLines.sort((a, b) => {
-    const timeA = a.match(/\[\d{2}:\d{2}(\.\d{1,3})?\]/)?.[0] || '';
-    const timeB = b.match(/\[\d{2}:\d{2}(\.\d{1,3})?\]/)?.[0] || '';
-    return timeA.localeCompare(timeB);
-  });
-
-  return mergedLines.join('\n');
 }
 
 // ─── Batch tracker entry ─────────────────────────────────────────────
@@ -674,9 +633,10 @@ class DownloadManager {
             lyricsContent = lyricsResponse.data.lrc.lyric;
 
             if (lyricsResponse.data.tlyric && lyricsResponse.data.tlyric.lyric) {
-              const originalLyrics = parseLyrics(lyricsResponse.data.lrc.lyric);
-              const translatedLyrics = parseLyrics(lyricsResponse.data.tlyric.lyric);
-              lyricsContent = mergeLyrics(originalLyrics, translatedLyrics);
+              lyricsContent = mergeLrcWithTranslation(
+                lyricsResponse.data.lrc.lyric,
+                lyricsResponse.data.tlyric.lyric
+              );
             }
           }
         }

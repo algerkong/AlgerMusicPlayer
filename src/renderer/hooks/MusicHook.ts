@@ -8,9 +8,10 @@ import { playbackRequestManager } from '@/services/playbackRequestManager';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
-import { findCurrentLyricIndex, parsePlayerLyrics } from '@/utils/lyricUtils';
 import { savePlaybackProgress } from '@/utils/playerUtils';
 import { isEditableTarget } from '@/utils/shortcutKeyboard';
+
+import { findCurrentLyricIndex, parsePlayerLyrics } from '../../shared/lyricUtils';
 
 export type MusicHookPlayer = {
   playMusic: SongResult;

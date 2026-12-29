@@ -1,5 +1,29 @@
-import type { ILyric, ILyricText, IWordData } from '@/types/music';
-import { parseLyrics } from '@/utils/yrcParser';
+// 歌词解析与译文对齐，主进程（下载）与渲染进程（播放）共用
+import { formatTime, parseLyrics } from './yrcParser';
+
+// 逐字歌词单词数据
+export interface IWordData {
+  text: string;
+  startTime: number;
+  duration: number;
+  space?: boolean;
+}
+
+export interface ILyricText {
+  text: string;
+  trText: string;
+  words?: IWordData[];
+  hasWordByWord?: boolean;
+  startTime?: number;
+  duration?: number;
+}
+
+export interface ILyric {
+  lrcTimeArray: number[];
+  lrcArray: ILyricText[];
+  // 新增字段标识是否包含逐字歌词
+  hasWordByWord?: boolean;
+}
 
 type PlayerLyrics = ILyric & { hasWordByWord: boolean };
 
@@ -159,3 +183,25 @@ export const alignLyricTranslations = (
     }
   }
 };
+
+/**
+ * Merge original LRC lyrics and translated LRC lyrics into a single LRC string.
+ */
+export function mergeLrcWithTranslation(originalText: string, translationText: string): string {
+  const { lrcArray } = parsePlayerLyrics(originalText);
+  alignLyricTranslations(lrcArray, parsePlayerLyrics(translationText).lrcArray);
+  const mergedLines: string[] = [];
+  lrcArray.forEach((line, index) => {
+    const start = line.startTime ?? -1;
+    const tag = start < 0 ? '' : `[${formatTime(start)}]`;
+    mergedLines.push(`${tag}${line.text}`);
+    if (line.trText) mergedLines.push(`${tag}${line.trText}`);
+    if (start >= 0 && line.duration) {
+      const end = start + line.duration;
+      if (index === lrcArray.length - 1 || end < (lrcArray[index + 1].startTime ?? end)) {
+        mergedLines.push(`[${formatTime(end)}]`);
+      }
+    }
+  });
+  return mergedLines.join('\n');
+}
