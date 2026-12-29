@@ -7,10 +7,9 @@ import { useDownloadStore } from '@/store/modules/download';
 import { getSongUrl } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
-import { alignLyricTranslations, parsePlayerLyrics } from '@/utils/lyricUtils';
-import { formatTime } from '@/utils/yrcParser';
 
 import type { DownloadSongInfo } from '../../shared/download';
+import { mergeLrcWithTranslation } from '../../shared/lyricUtils';
 
 const ipcRenderer = isElectron ? window.electron.ipcRenderer : null;
 
@@ -194,25 +193,3 @@ export const useDownload = () => {
     batchDownloadMusic
   };
 };
-
-/**
- * Merge original LRC lyrics and translated LRC lyrics into a single LRC string.
- */
-function mergeLrcWithTranslation(originalText: string, translationText: string): string {
-  const { lrcArray } = parsePlayerLyrics(originalText);
-  alignLyricTranslations(lrcArray, parsePlayerLyrics(translationText).lrcArray);
-  const mergedLines: string[] = [];
-  lrcArray.forEach((line, index) => {
-    const start = line.startTime ?? -1;
-    const tag = start < 0 ? '' : `[${formatTime(start)}]`;
-    mergedLines.push(`${tag}${line.text}`);
-    if (line.trText) mergedLines.push(`${tag}${line.trText}`);
-    if (start >= 0 && line.duration) {
-      const end = start + line.duration;
-      if (index === lrcArray.length - 1 || end < (lrcArray[index + 1].startTime ?? end)) {
-        mergedLines.push(`[${formatTime(end)}]`);
-      }
-    }
-  });
-  return mergedLines.join('\n');
-}

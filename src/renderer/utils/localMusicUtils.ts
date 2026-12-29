@@ -4,9 +4,9 @@
 import type { LocalMusicEntry, LocalMusicMeta } from '@/types/localMusic';
 import { SUPPORTED_AUDIO_FORMATS } from '@/types/localMusic';
 import type { ILyric, SongResult } from '@/types/music';
-import { parsePlayerLyrics } from '@/utils/lyricUtils';
 
 import { filePathToLocalUrl } from '../../shared/localUrl';
+import { parsePlayerLyrics } from '../../shared/lyricUtils';
 
 export { filePathToLocalUrl };
 

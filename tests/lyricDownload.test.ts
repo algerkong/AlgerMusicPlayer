@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useDownload } from '@/hooks/useDownload';
 import type { SongResult } from '@/types/music';
-import { parseLyrics } from '@/utils/yrcParser';
+
+import { parseLyrics } from '../src/shared/yrcParser';
 
 const mocks = vi.hoisted(() => {
   const invoke = vi.fn();

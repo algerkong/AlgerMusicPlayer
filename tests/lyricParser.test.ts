@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseLrcToILyric } from '@/utils/localMusicUtils';
-import { findCurrentLyricIndex, parsePlayerLyrics } from '@/utils/lyricUtils';
-import { parseLyrics } from '@/utils/yrcParser';
+
+import { findCurrentLyricIndex, parsePlayerLyrics } from '../src/shared/lyricUtils';
+import { parseLyrics } from '../src/shared/yrcParser';
 
 const parsed = (text: string) => {
   const result = parseLyrics(text);
