@@ -128,6 +128,7 @@ import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import { useUserStore } from '@/store/modules/user';
 import { isElectron } from '@/utils';
 import { openDirectory, selectDirectory } from '@/utils/fileOperation';
+import { formatCacheSize as formatBytes } from '@/utils/fileSize';
 
 import { SETTINGS_DATA_KEY, SETTINGS_DIALOG_KEY, SETTINGS_MESSAGE_KEY } from '../keys';
 import SBtn from '../SBtn.vue';
@@ -195,18 +196,6 @@ const cleanupPolicyOptions = computed(() => [
 const diskCacheUsagePercent = computed(() =>
   Math.min(100, Math.max(0, Math.round((diskCacheStats.value.usage || 0) * 100)))
 );
-
-const formatBytes = (bytes: number) => {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex++;
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
-};
 
 const readDiskCacheConfigFromUI = (): DiskCacheConfig => {
   const cleanupPolicy: DiskCacheCleanupPolicy =

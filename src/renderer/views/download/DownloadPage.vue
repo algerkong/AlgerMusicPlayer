@@ -613,6 +613,7 @@ import { useDownloadStore } from '@/store/modules/download';
 import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
+import { formatFileSize as formatSize } from '@/utils/fileSize';
 
 import type { DownloadTask } from '../../../shared/download';
 import { filePathToLocalUrl } from '../../../shared/localUrl';
@@ -683,14 +684,6 @@ const handleCoverError = (e: Event) => {
 };
 
 // ── Utility functions ───────────────────────────────────────────────────────
-
-const formatSize = (bytes: number) => {
-  if (!bytes) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${(bytes / k ** i).toFixed(1)} ${sizes[i]}`;
-};
 
 const copyPath = (path: string) => {
   navigator.clipboard
