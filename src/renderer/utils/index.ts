@@ -70,6 +70,11 @@ export const formatNumber = (num: string | number) => {
   num = Number(num);
   for (let i = 0; i < units.length; i++) {
     if (num >= units[i].value) {
+      // 99,999,999 rounds to 10000.0万, which is 1.0亿
+      const larger = units[i - 1];
+      if (larger && Number((num / units[i].value).toFixed(1)) * units[i].value >= larger.value) {
+        return `${(num / larger.value).toFixed(1)}${larger.symbol}`;
+      }
       return `${(num / units[i].value).toFixed(1)}${units[i].symbol}`;
     }
   }
