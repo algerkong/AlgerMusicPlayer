@@ -1,3 +1,5 @@
+import type { RouteLocationNormalized } from 'vue-router';
+
 const otherRouter = [
   {
     path: '/user/follows',
@@ -54,7 +56,10 @@ const otherRouter = [
       back: true
     },
     component: () => import('@/views/artist/detail.vue'),
-    props: (route) => ({ key: route.params.id })
+    props: (route: RouteLocationNormalized) => ({
+      key: route.params.id,
+      artistId: Number(route.params.id)
+    })
   },
   {
     path: '/music-list/:id?',
