@@ -425,6 +425,7 @@ import {
   onMounted,
   onUnmounted,
   ref,
+  toRef,
   watch
 } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -450,7 +451,9 @@ const route = useRoute();
 const playerStore = usePlayerStore();
 const message = useMessage();
 
-const artistId = computed(() => Number(route.params.id));
+// KeepAlive 中的请求可能在切换路由后才返回，后续分页仍应使用本页的歌手 ID。
+const props = defineProps<{ artistId: number }>();
+const artistId = toRef(props, 'artistId');
 const activeTab = ref('songs');
 
 const scrollbarRef = ref<any>(null);
